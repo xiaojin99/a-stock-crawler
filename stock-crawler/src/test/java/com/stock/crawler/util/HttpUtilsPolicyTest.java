@@ -100,6 +100,34 @@ class HttpUtilsPolicyTest {
         assertEquals(1, requests.get());
     }
 
+    @Test
+    void get_treatsRiskControl403AsProviderCooldown() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        server.createContext("/risk-control", exchange -> {
+            requests.incrementAndGet();
+            respond(exchange, 403, """
+                    {"Result":{"code":403,"isCaptchaEnabled":true,"msg":"hit risk"}}
+                    """);
+        });
+        CrawlerRequestPolicy policy = new CrawlerRequestPolicy(
+                Duration.ofSeconds(1),
+                Duration.ofSeconds(1),
+                Duration.ofSeconds(4),
+                2);
+
+        ProviderRateLimitException blocked = assertThrows(
+                ProviderRateLimitException.class,
+                () -> HttpUtils.get(baseUrl + "/risk-control", null, policy));
+        ProviderRateLimitException cooldown = assertThrows(
+                ProviderRateLimitException.class,
+                () -> HttpUtils.get(baseUrl + "/risk-control", null, policy));
+
+        assertEquals(Duration.ofMinutes(30), blocked.getRetryAfter());
+        assertTrue(cooldown.getRetryAfter().compareTo(Duration.ofMinutes(29)) > 0);
+        assertTrue(cooldown.getRetryAfter().compareTo(Duration.ofMinutes(30)) <= 0);
+        assertEquals(1, requests.get());
+    }
+
     private void respond(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.sendResponseHeaders(status, bytes.length);

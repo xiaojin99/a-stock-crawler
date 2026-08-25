@@ -3,7 +3,7 @@ package com.stock.crawler.exception;
 import java.io.IOException;
 import java.time.Duration;
 
-/** Indicates a provider 429 response or an active provider cooldown. */
+/** Indicates provider rate limiting, risk control, or an active provider cooldown. */
 public class ProviderRateLimitException extends IOException {
 
     private final String provider;

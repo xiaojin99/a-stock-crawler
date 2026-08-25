@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -42,7 +43,9 @@ public final class HttpUtils {
     public static final Charset GBK = Charset.forName("GBK");
 
     private static final long RETRY_DELAY_MS = 250L;
+    private static final long RISK_CONTROL_BODY_PEEK_BYTES = 4096L;
     private static final Duration DEFAULT_RATE_LIMIT_COOLDOWN = Duration.ofMinutes(5);
+    private static final Duration RISK_CONTROL_COOLDOWN = Duration.ofMinutes(30);
     private static final Duration CIRCUIT_OPEN_DURATION = Duration.ofSeconds(60);
     private static final int CIRCUIT_FAILURE_THRESHOLD = 3;
     private static final Object EASTMONEY_LOCK = new Object();
@@ -263,6 +266,11 @@ public final class HttpUtils {
                     startCooldown(url, cooldown);
                     throw new ProviderRateLimitException(providerKey(url), cooldown);
                 }
+                if (status == 403 && isRiskControlResponse(response)) {
+                    startCooldown(url, RISK_CONTROL_COOLDOWN);
+                    throw new ProviderRateLimitException(
+                            providerKey(url), RISK_CONTROL_COOLDOWN);
+                }
                 if (status >= 400 && status < 500) {
                     throw new NonRetryableHttpException("HTTP " + status + " from: " + url);
                 }
@@ -307,6 +315,13 @@ public final class HttpUtils {
                 ? lastException
                 : new IOException(
                         "Request failed after " + policy.maxAttempts() + " attempts: " + url);
+    }
+
+    private static boolean isRiskControlResponse(Response response) throws IOException {
+        String body = response.peekBody(RISK_CONTROL_BODY_PEEK_BYTES)
+                .string()
+                .toLowerCase(Locale.ROOT);
+        return body.contains("hit risk") || body.contains("\"iscaptchaenabled\":true");
     }
 
     private static OkHttpClient clientFor(
