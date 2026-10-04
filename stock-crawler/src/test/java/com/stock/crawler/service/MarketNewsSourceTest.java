@@ -17,6 +17,24 @@ import org.junit.jupiter.api.Test;
 class MarketNewsSourceTest {
 
     @Test
+    void baiduUsesPublicArticleLinkAndRejectsInternalDocumentLoc() {
+        var httpClient = new RecordingNewsHttpClient("""
+                {"Result":{"content":{"list":[
+                  {"title":"原文","third_url":"https://m.10jqka.com.cn/news/1.shtml","loc":"http://dps.baidu.com/data/internal"},
+                  {"title":"仅内部标识","loc":"http://dps.baidu.com/data/internal"},
+                  {"title":"有效旧地址","loc":"https://example.test/article"},
+                  {"title":"无效协议","third_url":"javascript:alert(1)","loc":"http://dps.baidu.com/data/internal"}
+                ]}}}
+                """);
+        var service = new MarketNewsService(httpClient, new StubStockIntelligenceService());
+        var result = service.fetchNews(MarketNewsSource.BAIDU_EXPRESS, 4);
+        assertEquals("https://m.10jqka.com.cn/news/1.shtml", result.get(0).getUrl());
+        assertEquals("", result.get(1).getUrl());
+        assertEquals("https://example.test/article", result.get(2).getUrl());
+        assertEquals("", result.get(3).getUrl());
+    }
+
+    @Test
     void fetchNews_routesClsThroughControlledHttpAndAppliesLimit() {
         RecordingNewsHttpClient httpClient = new RecordingNewsHttpClient("""
                 {"data":{"roll_data":[

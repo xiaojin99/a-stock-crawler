@@ -10,6 +10,7 @@ import com.stock.crawler.model.MarketNewsItem;
 import com.stock.crawler.model.StockBasicInfo;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
+import com.stock.crawler.util.NewsArticleUrl;
 import com.stock.crawler.util.ParseUtils;
 import com.stock.crawler.util.StockCodeUtils;
 import org.slf4j.Logger;
@@ -201,6 +202,10 @@ public class StockIntelligenceService {
                 EASTMONEY_GLOBAL_NEWS_URL + "?" + buildQuery(params),
                 Map.of("Referer", "https://kuaixun.eastmoney.com/"),
                 CrawlerRequestPolicy.backgroundNews());
+        return parseGlobalNews(json);
+    }
+
+    List<MarketNewsItem> parseGlobalNews(String json) throws IOException {
         JsonNode root = objectMapper.readTree(json);
         JsonNode list = root.path("data").path("fastNewsList");
         List<MarketNewsItem> results = new ArrayList<>();
@@ -213,7 +218,7 @@ public class StockIntelligenceService {
                     .content(limit(text(item, "summary"), 220))
                     .time(text(item, "showTime"))
                     .source("东方财富")
-                    .url(text(item, "url"))
+                    .url(NewsArticleUrl.eastMoney(text(item, "url"), text(item, "code")))
                     .build());
         }
         return results;

@@ -8,6 +8,7 @@ import com.stock.crawler.model.MarketHotItem;
 import com.stock.crawler.model.MarketNewsItem;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
+import com.stock.crawler.util.NewsArticleUrl;
 import com.stock.crawler.util.StockCodeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -287,7 +288,7 @@ public class MarketNewsService {
                         .title(title)
                         .content(content)
                         .time(normalizedTime)
-                        .url(text(item, "loc"))
+                        .url(NewsArticleUrl.baidu(text(item, "third_url"), text(item, "loc")))
                         .source("百度股市通")
                         .build());
                 if (results.size() >= limit) {

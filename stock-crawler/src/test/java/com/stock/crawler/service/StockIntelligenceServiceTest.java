@@ -60,4 +60,21 @@ class StockIntelligenceServiceTest {
         assertEquals("https://static.cninfo.com.cn/finalpage/2026-06-27/1225389844.PDF",
                 result.getFirst().getUrl());
     }
+    @Test
+    @DisplayName("东方财富快讯缺少 url 时由文章 code 生成可访问的原文链接")
+    void globalNewsResolvesArticleCode() throws Exception {
+        var result = new StockIntelligenceService().parseGlobalNews("""
+                {"data":{"fastNewsList":[
+                  {"title":"快讯","code":"202610023888328174","summary":"内容"},
+                  {"title":"直链","url":"https://finance.eastmoney.com/a/direct.html","code":"202610023888328174"},
+                  {"title":"缺少标识"},
+                  {"title":"无效标识","code":"../../invalid","url":"javascript:alert(1)"}
+                ]}}
+                """);
+        assertEquals("https://finance.eastmoney.com/a/202610023888328174.html", result.get(0).getUrl());
+        assertEquals("https://finance.eastmoney.com/a/direct.html", result.get(1).getUrl());
+        assertEquals("", result.get(2).getUrl());
+        assertEquals("", result.get(3).getUrl());
+    }
+
 }
