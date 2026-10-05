@@ -11,6 +11,8 @@ public class TechnicalIndicators implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    private PriceAdjustment adjustment = PriceAdjustment.UNKNOWN;
+    private VolumeUnit volumeUnit = VolumeUnit.UNKNOWN;
     private String code;
     private LocalDate date;
 
@@ -102,6 +104,11 @@ public class TechnicalIndicators implements Serializable {
     public void setMacdSignal(String macdSignal) { this.macdSignal = macdSignal; }
     public String getRsiSignal() { return rsiSignal; }
     public void setRsiSignal(String rsiSignal) { this.rsiSignal = rsiSignal; }
+
+    public PriceAdjustment getAdjustment() { return adjustment == null ? PriceAdjustment.UNKNOWN : adjustment; }
+    public void setAdjustment(PriceAdjustment value) { adjustment = value; }
+    public VolumeUnit getVolumeUnit() { return volumeUnit == null ? VolumeUnit.UNKNOWN : volumeUnit; }
+    public void setVolumeUnit(VolumeUnit value) { volumeUnit = value; }
 
     public static class Builder {
         private final TechnicalIndicators instance = new TechnicalIndicators();

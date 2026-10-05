@@ -6,13 +6,19 @@ import com.stock.crawler.datasource.MarketDataSource;
 import com.stock.crawler.datasource.SinaDataSource;
 import com.stock.crawler.datasource.TencentDataSource;
 import com.stock.crawler.kline.KLineAggregator;
+import com.stock.crawler.kline.KLineValidator;
+import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.model.TechnicalIndicators;
 import com.stock.crawler.util.StockCodeUtils;
+import com.stock.crawler.util.CrawlerRequestPolicy;
+import com.stock.crawler.util.RequestDeadline;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.InterruptedIOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -128,19 +134,39 @@ public class StockMarketService {
      * 获取 K 线数据
      */
     public List<KLineData> getKLineData(String stockCode, String period, int days) {
+        return getKLineData(stockCode, period, days, CrawlerRequestPolicy.interactive()
+                .withDeadline(RequestDeadline.after(Duration.ofSeconds(10))));
+    }
+
+    /**
+     * 获取 K 线，所有备用来源共享同一预算。未传外层 deadline 时使用 policy.callDeadline。
+     * 超时或取消显式失败，不作为合法空数据返回，也不缓存迟到结果。
+     * 自定义适配器需实现带 policy 的入口才能取消其底层 I/O。
+     */
+    public List<KLineData> getKLineData(String stockCode, String period, int days,
+                                      CrawlerRequestPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        CrawlerRequestPolicy boundedPolicy = policy.deadline() == null
+                ? policy.withDeadline(RequestDeadline.after(policy.callDeadline())) : policy;
+        checkKLineBudget(boundedPolicy.deadline());
         String normalizedCode = normalizeStockCode(stockCode);
         String normalizedPeriod = normalizePeriod(period);
         String cacheKey = normalizedCode + ":" + normalizedPeriod + ":" + days;
 
         CacheEntry<List<KLineData>> entry = klineCache.get(cacheKey);
         if (entry != null && !entry.isExpired()) {
-            return entry.value;
+            List<KLineData> cached = KLineValidator.validateAndCopy(entry.value, normalizedCode, normalizedPeriod);
+            checkKLineBudget(boundedPolicy.deadline());
+            return cached;
         }
 
-        List<KLineData> klines = fetchKLineFromDataSource(normalizedCode, normalizedPeriod, days);
+        List<KLineData> klines = fetchKLineFromDataSource(normalizedCode, normalizedPeriod, days, boundedPolicy);
+        checkKLineBudget(boundedPolicy.deadline());
         if (klines != null && !klines.isEmpty()) {
+            List<KLineData> result = KLineValidator.validateAndCopy(klines, normalizedCode, normalizedPeriod);
+            checkKLineBudget(boundedPolicy.deadline());
             klineCache.put(cacheKey, new CacheEntry<>(klines, KLINE_CACHE_TTL_MS));
-            return klines;
+            return result;
         }
         return new ArrayList<>();
     }
@@ -210,9 +236,11 @@ public class StockMarketService {
         return results;
     }
 
-    private List<KLineData> fetchKLineFromDataSource(String stockCode, String period, int days) {
+    private List<KLineData> fetchKLineFromDataSource(String stockCode, String period, int days,
+                                                   CrawlerRequestPolicy policy) {
         int requiredDailyBars = KLineAggregator.requiredDailyBars(period, days);
         for (MarketDataSource dataSource : dataSources) {
+            checkKLineBudget(policy.deadline());
             if (!dataSource.isAvailable()) {
                 continue;
             }
@@ -220,19 +248,47 @@ public class StockMarketService {
                 continue;
             }
             try {
-                List<KLineData> dailyKlines = dataSource.getKLineData(stockCode, "day", requiredDailyBars);
+                int sourceBars = Math.min(requiredDailyBars, dataSource.maxDailyKLineBars());
+                checkKLineBudget(policy.deadline());
+                List<KLineData> dailyKlines = KLineValidator.validateAndCopy(
+                        dataSource.getKLineData(stockCode, "day", sourceBars, policy), stockCode, "day");
+                checkKLineBudget(policy.deadline());
                 if (!dailyKlines.isEmpty()) {
-                    List<KLineData> aggregated = KLineAggregator.aggregate(dailyKlines, period, days);
+                    List<KLineData> aggregated = KLineAggregator.aggregateRecentWindow(dailyKlines, period, days);
                     if (!aggregated.isEmpty()) {
                         return aggregated;
                     }
                 }
             } catch (RuntimeException ex) {
+                // Cancellation/outer deadline is an operation failure, never a reason to try another source.
+                checkKLineBudget(policy.deadline());
+                if (isInterruptedFailure(ex)) throw ex;
                 log.warn("market_data_source_kline_failed source={} stockCode={} period={} days={} message={}",
                         dataSource.getName(), stockCode, period, days, ex.getMessage(), ex);
             }
         }
+        checkKLineBudget(policy.deadline());
         return new ArrayList<>();
+    }
+
+    private static void checkKLineBudget(RequestDeadline deadline) {
+        try {
+            deadline.remainingNanos();
+        } catch (InterruptedIOException ex) {
+            throw new MarketDataAccessException("StockMarketService", "kline",
+                    "K-line operation cancelled or deadline exceeded", ex);
+        }
+    }
+
+    private static boolean isInterruptedFailure(Throwable failure) {
+        // Socket timeouts also extend InterruptedIOException, but remain eligible for fallback.
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+        }
+        return false;
     }
 
     private String normalizeStockCode(String stockCode) {

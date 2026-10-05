@@ -7,7 +7,6 @@ import java.math.RoundingMode;
 import java.time.YearMonth;
 import java.time.temporal.WeekFields;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -30,18 +29,28 @@ public final class KLineAggregator {
      * 聚合日 K 数据，并在完成涨跌幅计算后截取最近 {@code bars} 根。
      */
     public static List<KLineData> aggregate(List<KLineData> dailyKlines, String period, int bars) {
+        return aggregate(dailyKlines, period, bars, false);
+    }
+
+    /**
+     * 聚合来源返回的最近窗口。缺少窗口起点之前的证据，首个周/月/年可能不完整，
+     * 因此只将其收盘用于下一根涨跌幅，不作为完整周期展示。
+     * 当前尚未结束的末周期保留；不据此证明中间交易日完整或上市以来覆盖完整。
+     */
+    public static List<KLineData> aggregateRecentWindow(List<KLineData> dailyKlines, String period, int bars) {
+        return aggregate(dailyKlines, period, bars, true);
+    }
+
+    private static List<KLineData> aggregate(List<KLineData> dailyKlines, String period, int bars,
+                                             boolean discardLeadingBucket) {
         if (dailyKlines == null || dailyKlines.isEmpty() || bars <= 0) {
             return List.of();
         }
 
         String normalizedPeriod = normalizePeriod(period);
-        List<KLineData> sorted = dailyKlines.stream()
-                .filter(KLineAggregator::hasRequiredFields)
-                .sorted(Comparator.comparing(KLineData::getDate))
-                .toList();
-        if (sorted.isEmpty()) {
-            return List.of();
-        }
+        KLineData first = dailyKlines.getFirst();
+        List<KLineData> sorted = KLineValidator.validateAndCopy(dailyKlines,
+                first == null ? null : first.getCode(), "day");
         if ("day".equals(normalizedPeriod)) {
             return tail(sorted.stream().map(KLineAggregator::copyDaily).toList(), bars);
         }
@@ -56,7 +65,7 @@ public final class KLineAggregator {
                 .map(bucket -> aggregateBucket(bucket, normalizedPeriod))
                 .toList();
         applyChangePercent(aggregated);
-        return tail(aggregated, bars);
+        return tail(discardLeadingBucket ? aggregated.subList(1, aggregated.size()) : aggregated, bars);
     }
 
     /**
@@ -67,36 +76,12 @@ public final class KLineAggregator {
             return 0;
         }
         long required = switch (normalizePeriod(period)) {
-            case "week" -> (long) (bars + 1) * 6;
-            case "month" -> (long) (bars + 1) * 23;
-            case "year" -> (long) (bars + 1) * 250;
+            case "week" -> ((long) bars + 1) * 6;
+            case "month" -> ((long) bars + 1) * 23;
+            case "year" -> ((long) bars + 1) * 250;
             default -> bars;
         };
         return (int) Math.min(required, MAX_DAILY_BARS);
-    }
-
-    private static boolean hasRequiredFields(KLineData kline) {
-        if (kline == null
-                || kline.getDate() == null
-                || !isPositive(kline.getOpen())
-                || !isPositive(kline.getHigh())
-                || !isPositive(kline.getLow())
-                || !isPositive(kline.getClose())) {
-            return false;
-        }
-        if (kline.getHigh().compareTo(kline.getLow()) < 0
-                || kline.getHigh().compareTo(kline.getOpen()) < 0
-                || kline.getHigh().compareTo(kline.getClose()) < 0
-                || kline.getLow().compareTo(kline.getOpen()) > 0
-                || kline.getLow().compareTo(kline.getClose()) > 0) {
-            return false;
-        }
-        return (kline.getVolume() == null || kline.getVolume() >= 0)
-                && (kline.getAmount() == null || kline.getAmount().signum() >= 0);
-    }
-
-    private static boolean isPositive(BigDecimal value) {
-        return value != null && value.signum() > 0;
     }
 
     private static Object bucketKey(KLineData kline, String period) {
@@ -129,9 +114,10 @@ public final class KLineAggregator {
                 .high(high)
                 .low(low)
                 .close(last.getClose())
-                .volume(bucket.stream().mapToLong(item -> valueOrZero(item.getVolume())).sum())
+                .volume(sumVolume(bucket))
                 .amount(sumDecimal(bucket, KLineData::getAmount))
                 .turnoverRate(sumDecimal(bucket, KLineData::getTurnoverRate))
+                .adjustment(first.getAdjustment()).volumeUnit(first.getVolumeUnit())
                 .period(period)
                 .build();
     }
@@ -139,10 +125,22 @@ public final class KLineAggregator {
     private static BigDecimal sumDecimal(
             List<KLineData> bucket,
             Function<KLineData, BigDecimal> extractor) {
-        return bucket.stream()
-                .map(extractor)
-                .map(KLineAggregator::valueOrZero)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal sum = BigDecimal.ZERO;
+        for (KLineData row : bucket) {
+            BigDecimal value = extractor.apply(row);
+            if (value == null) return null;
+            sum = sum.add(value);
+        }
+        return sum;
+    }
+
+    private static Long sumVolume(List<KLineData> bucket) {
+        long sum = 0;
+        for (KLineData row : bucket) {
+            if (row.getVolume() == null) return null;
+            sum = Math.addExact(sum, row.getVolume());
+        }
+        return sum;
     }
 
     private static void applyChangePercent(List<KLineData> aggregated) {
@@ -171,6 +169,7 @@ public final class KLineAggregator {
                 .amount(daily.getAmount())
                 .changePercent(daily.getChangePercent())
                 .turnoverRate(daily.getTurnoverRate())
+                .adjustment(daily.getAdjustment()).volumeUnit(daily.getVolumeUnit())
                 .period("day")
                 .build();
     }
@@ -178,14 +177,6 @@ public final class KLineAggregator {
     private static <T> List<T> tail(List<T> values, int limit) {
         int fromIndex = Math.max(0, values.size() - limit);
         return new ArrayList<>(values.subList(fromIndex, values.size()));
-    }
-
-    private static long valueOrZero(Long value) {
-        return value == null ? 0L : value;
-    }
-
-    private static BigDecimal valueOrZero(BigDecimal value) {
-        return value == null ? BigDecimal.ZERO : value;
     }
 
     private static String normalizePeriod(String period) {

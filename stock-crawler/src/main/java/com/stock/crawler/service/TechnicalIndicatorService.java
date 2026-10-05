@@ -1,6 +1,7 @@
 package com.stock.crawler.service;
 
 import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.VolumeUnit;
 import com.stock.crawler.model.TechnicalIndicators;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +44,10 @@ public class TechnicalIndicatorService {
             return null;
         }
         try {
+            var adjustment = klineData.getFirst().getAdjustment();
+            if (klineData.stream().anyMatch(row -> row.getAdjustment() != adjustment)) {
+                throw new IllegalArgumentException("Cannot calculate indicators from mixed price adjustments");
+            }
             BarSeries series = buildBarSeries(klineData);
             int lastIndex = series.getEndIndex();
             KLineData latestKline = klineData.get(klineData.size() - 1);
@@ -92,10 +97,12 @@ public class TechnicalIndicatorService {
                     .bollUpper(toBigDecimal(bollUpper.getValue(lastIndex)))
                     .bollMiddle(toBigDecimal(bollMiddle.getValue(lastIndex)))
                     .bollLower(toBigDecimal(bollLower.getValue(lastIndex)))
-                    .volumeMa5(toBigDecimal(volumeSma5.getValue(lastIndex)))
-                    .volumeMa10(toBigDecimal(volumeSma10.getValue(lastIndex)))
+                    .volumeMa5(hasVolumeWindow(klineData, 5) ? toBigDecimal(volumeSma5.getValue(lastIndex)) : null)
+                    .volumeMa10(hasVolumeWindow(klineData, 10) ? toBigDecimal(volumeSma10.getValue(lastIndex)) : null)
                     .build();
 
+            indicators.setAdjustment(latestKline.getAdjustment());
+            indicators.setVolumeUnit(VolumeUnit.SHARE);
             indicators.setTrend(determineTrend(indicators, latestKline.getClose()));
             indicators.setMacdSignal(determineMacdSignal(indicators));
             indicators.setRsiSignal(determineRsiSignal(indicators));
@@ -106,6 +113,18 @@ public class TechnicalIndicatorService {
                     klineData.size(), ex.getMessage(), ex);
             return null;
         }
+    }
+
+    /** 成交量指标统一为股；未知单位只为价格指标提供内部零占位。 */
+    private BigDecimal normalizedVolume(KLineData row) {
+        if (row.getVolume() == null || row.getVolumeUnit() == VolumeUnit.UNKNOWN) return BigDecimal.ZERO;
+        BigDecimal value = BigDecimal.valueOf(row.getVolume());
+        return row.getVolumeUnit() == VolumeUnit.LOT ? value.multiply(BigDecimal.valueOf(100)) : value;
+    }
+
+    private boolean hasVolumeWindow(List<KLineData> rows, int size) {
+        return rows.size() >= size && rows.subList(rows.size() - size, rows.size()).stream()
+                .allMatch(row -> row.getVolume() != null && row.getVolume() >= 0 && row.getVolumeUnit() != VolumeUnit.UNKNOWN);
     }
 
     private BarSeries buildBarSeries(List<KLineData> klineData) {
@@ -119,7 +138,9 @@ public class TechnicalIndicatorService {
                     .highPrice(DecimalNum.valueOf(kline.getHigh()))
                     .lowPrice(DecimalNum.valueOf(kline.getLow()))
                     .closePrice(DecimalNum.valueOf(kline.getClose()))
-                    .volume(DecimalNum.valueOf(kline.getVolume()))
+                    // ta4j needs a volume value even for price-only indicators. This placeholder
+                    // is never exposed: volume outputs require a complete, known input window.
+                    .volume(DecimalNum.valueOf(normalizedVolume(kline)))
                     .build();
             series.addBar(bar);
         }

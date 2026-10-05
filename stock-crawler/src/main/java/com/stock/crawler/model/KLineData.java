@@ -22,6 +22,8 @@ public class KLineData implements Serializable {
     private BigDecimal changePercent;
     private BigDecimal turnoverRate;
     private String period;
+    private PriceAdjustment adjustment = PriceAdjustment.UNKNOWN;
+    private VolumeUnit volumeUnit = VolumeUnit.UNKNOWN;
 
     public KLineData() {
     }
@@ -53,6 +55,11 @@ public class KLineData implements Serializable {
     public String getPeriod() { return period; }
     public void setPeriod(String period) { this.period = period; }
 
+    public PriceAdjustment getAdjustment() { return adjustment == null ? PriceAdjustment.UNKNOWN : adjustment; }
+    public void setAdjustment(PriceAdjustment value) { adjustment = value; }
+    public VolumeUnit getVolumeUnit() { return volumeUnit == null ? VolumeUnit.UNKNOWN : volumeUnit; }
+    public void setVolumeUnit(VolumeUnit value) { volumeUnit = value; }
+
     public static class Builder {
         private final KLineData instance = new KLineData();
 
@@ -67,6 +74,8 @@ public class KLineData implements Serializable {
         public Builder changePercent(BigDecimal changePercent) { instance.changePercent = changePercent; return this; }
         public Builder turnoverRate(BigDecimal turnoverRate) { instance.turnoverRate = turnoverRate; return this; }
         public Builder period(String period) { instance.period = period; return this; }
+        public Builder adjustment(PriceAdjustment value) { instance.adjustment = value; return this; }
+        public Builder volumeUnit(VolumeUnit value) { instance.volumeUnit = value; return this; }
         public KLineData build() { return instance; }
     }
 

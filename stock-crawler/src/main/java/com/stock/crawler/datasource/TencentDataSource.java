@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.PriceAdjustment;
+import com.stock.crawler.kline.KLineValidator;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
@@ -51,19 +53,25 @@ public class TencentDataSource implements MarketDataSource {
      * 约 8 年日K(2000 根)，足够聚合月K/年K；上层 requiredDailyBars 可能远超此值，这里兜底。
      */
     private static final int TENCENT_KLINE_MAX_COUNT = 2000;
-    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final DateTimeFormatter QUOTE_TIME = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private final QuoteBodyFetcher quoteBodyFetcher;
+    private final QuoteBodyFetcher klineBodyFetcher;
 
     public TencentDataSource() {
         this((url, policy) -> HttpUtils.getWithCharset(url, HttpUtils.GBK, policy));
     }
 
     TencentDataSource(QuoteBodyFetcher quoteBodyFetcher) {
+        this(quoteBodyFetcher, (url, policy) -> HttpUtils.get(url, Map.of(), policy));
+    }
+
+    TencentDataSource(QuoteBodyFetcher quoteBodyFetcher, QuoteBodyFetcher klineBodyFetcher) {
         this.quoteBodyFetcher = Objects.requireNonNull(quoteBodyFetcher, "quoteBodyFetcher");
+        this.klineBodyFetcher = Objects.requireNonNull(klineBodyFetcher, "klineBodyFetcher");
     }
 
     @Override
@@ -227,6 +235,11 @@ public class TencentDataSource implements MarketDataSource {
 
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days) {
+        return getKLineData(stockCode, period, days, CrawlerRequestPolicy.interactive());
+    }
+
+    @Override
+    public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
         // 腾讯仅对指数提供日 K 线：股票 K 线仍由 Baidu/Sina/EastMoney 提供，保持原有行为。
         if (!isIndexCode(stockCode) || !"day".equals(normalizePeriod(period))) {
             return new ArrayList<>();
@@ -234,13 +247,16 @@ public class TencentDataSource implements MarketDataSource {
         try {
             int count = Math.min(Math.max(1, days), TENCENT_KLINE_MAX_COUNT);
             String url = String.format(TENCENT_KLINE_URL, stockCode, count);
-            String body = HttpUtils.get(url, Map.of(), CrawlerRequestPolicy.interactive());
-            return parseTencentKLineData(stockCode, period, body);
+            String body = klineBodyFetcher.fetch(url, policy);
+            return parseTencentKLineData(stockCode, normalizePeriod(period), body);
         } catch (Exception ex) {
-            log.warn("tencent_kline_failed stockCode={} period={} days={} message={}",
-                    stockCode, period, days, ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException(getName(), "kline", "Tencent index K-line request failed", ex);
         }
+    }
+
+    @Override
+    public int maxDailyKLineBars() {
+        return TENCENT_KLINE_MAX_COUNT;
     }
 
     @Override
@@ -257,30 +273,35 @@ public class TencentDataSource implements MarketDataSource {
         List<KLineData> klineList = new ArrayList<>();
         try {
             JsonNode root = objectMapper.readTree(body);
+            if (!"0".equals(root.path("code").asText())) {
+                throw new IllegalArgumentException("Tencent K-line business response failed");
+            }
+            // This adapter supports indices only. Do not substitute adjusted stock data.
             JsonNode dayArray = root.path("data").path(stockCode).path("day");
             if (!dayArray.isArray()) {
-                return klineList;
+                throw new IllegalArgumentException("Tencent index K-line day array is missing");
             }
             for (JsonNode row : dayArray) {
                 if (!row.isArray() || row.size() < 6) {
-                    continue;
+                    throw new IllegalArgumentException("Tencent index K-line row is incomplete");
                 }
                 klineList.add(KLineData.builder()
                         .code(stockCode)
                         .date(LocalDate.parse(row.get(0).asText(), KLINE_DATE))
-                        .open(ParseUtils.parseBigDecimal(row.get(1).asText()))
-                        .close(ParseUtils.parseBigDecimal(row.get(2).asText()))
-                        .high(ParseUtils.parseBigDecimal(row.get(3).asText()))
-                        .low(ParseUtils.parseBigDecimal(row.get(4).asText()))
-                        .volume(ParseUtils.parseBigDecimal(row.get(5).asText()).longValue())
+                        .open(ParseUtils.parseRequiredBigDecimal(row.get(1).asText()))
+                        .close(ParseUtils.parseRequiredBigDecimal(row.get(2).asText()))
+                        .high(ParseUtils.parseRequiredBigDecimal(row.get(3).asText()))
+                        .low(ParseUtils.parseRequiredBigDecimal(row.get(4).asText()))
+                        .volume(ParseUtils.parseNullableBigDecimal(row.get(5).asText()) == null ? null
+                                : ParseUtils.parseRequiredBigDecimal(row.get(5).asText()).longValueExact())
+                        .adjustment(PriceAdjustment.INDEX)
                         .period(period)
                         .build());
             }
+            return KLineValidator.validateAndCopy(klineList, stockCode, period);
         } catch (Exception ex) {
-            log.warn("tencent_kline_parse_failed stockCode={} period={} message={}",
-                    stockCode, period, ex.getMessage(), ex);
+            throw new MarketDataAccessException(getName(), "kline", "Tencent index K-line response parsing failed", ex);
         }
-        return klineList;
     }
 
     private boolean isIndexCode(String stockCode) {

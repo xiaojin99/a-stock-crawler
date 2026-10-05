@@ -8,7 +8,8 @@ public record CrawlerRequestPolicy(
         Duration connectTimeout,
         Duration readTimeout,
         Duration callDeadline,
-        int maxAttempts) {
+        int maxAttempts,
+        RequestDeadline deadline) {
 
     private static final CrawlerRequestPolicy LEGACY_DEFAULT = new CrawlerRequestPolicy(
             Duration.ofSeconds(10),
@@ -27,6 +28,16 @@ public record CrawlerRequestPolicy(
             Duration.ofSeconds(3),
             Duration.ofSeconds(5),
             1);
+
+    public CrawlerRequestPolicy(Duration connectTimeout, Duration readTimeout, Duration callDeadline, int maxAttempts) {
+        this(connectTimeout, readTimeout, callDeadline, maxAttempts, null);
+    }
+
+    /** Preserve one outer budget instead of restarting the clock for each provider. */
+    public CrawlerRequestPolicy withDeadline(RequestDeadline deadline) {
+        return new CrawlerRequestPolicy(connectTimeout, readTimeout, callDeadline, maxAttempts,
+                Objects.requireNonNull(deadline, "deadline"));
+    }
 
     public CrawlerRequestPolicy {
         Objects.requireNonNull(connectTimeout, "connectTimeout");
@@ -66,8 +77,8 @@ public record CrawlerRequestPolicy(
     }
 
     private static void requirePositive(Duration duration, String name) {
-        if (duration.isZero() || duration.isNegative()) {
-            throw new IllegalArgumentException(name + " must be positive");
+        if (duration.isZero() || duration.isNegative() || duration.compareTo(Duration.ofMinutes(5)) > 0) {
+            throw new IllegalArgumentException(name + " must be positive and at most 5 minutes");
         }
     }
 }

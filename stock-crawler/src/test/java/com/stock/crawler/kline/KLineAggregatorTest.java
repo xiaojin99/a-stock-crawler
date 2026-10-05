@@ -11,6 +11,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @DisplayName("K 线周期聚合测试")
 class KLineAggregatorTest {
@@ -75,16 +76,14 @@ class KLineAggregatorTest {
         assertEquals(253, KLineAggregator.requiredDailyBars("month", 10));
         assertEquals(12_750, KLineAggregator.requiredDailyBars("year", 50));
         assertEquals(13_000, KLineAggregator.requiredDailyBars("year", 100));
+        assertEquals(13_000, KLineAggregator.requiredDailyBars("year", Integer.MAX_VALUE));
     }
 
     @Test
-    @DisplayName("ISO 周应跨自然年聚合并过滤缺失 OHLC 的记录")
+    @DisplayName("ISO 周应跨自然年聚合")
     void aggregatesIsoWeeksAcrossCalendarYear() {
-        KLineData missingClose = kline("2025-01-02", "12", "13", "11", "12", 99L, "99", "1");
-        missingClose.setClose(null);
         List<KLineData> daily = List.of(
                 kline("2025-01-03", "12", "15", "11", "14", 30L, "300", "3"),
-                missingClose,
                 kline("2024-12-29", "9", "11", "8", "10", 10L, "100", "1"),
                 kline("2024-12-30", "10", "13", "9", "12", 20L, "200", "2"));
 
@@ -129,12 +128,10 @@ class KLineAggregatorTest {
         assertEquals(46, KLineAggregator.requiredDailyBars("m", 1));
         assertEquals(500, KLineAggregator.requiredDailyBars("y", 1));
 
-        List<KLineData> yearly = KLineAggregator.aggregate(List.of(
+        assertThrows(IllegalArgumentException.class, () -> KLineAggregator.aggregate(List.of(
                 kline("2023-12-29", "0", "0", "0", "0", 1L, "1", "1"),
-                kline("2024-12-31", "1", "2", "1", "2", 1L, "1", "1")), "year", 1);
+                kline("2024-12-31", "1", "2", "1", "2", 1L, "1", "1")), "year", 1));
 
-        assertEquals(1, yearly.size());
-        assertNull(yearly.getFirst().getChangePercent());
     }
 
     @Test
@@ -144,8 +141,34 @@ class KLineAggregatorTest {
         KLineData negativeLow = kline("2025-01-03", "10", "11", "-1", "10", 1L, "1", "1");
         KLineData highBelowClose = kline("2025-01-04", "10", "11", "9", "12", 1L, "1", "1");
 
-        assertEquals(List.of(), KLineAggregator.aggregate(
+        assertThrows(IllegalArgumentException.class, () -> KLineAggregator.aggregate(
                 List.of(zeroClose, negativeLow, highBelowClose), "day", 3));
+    }
+
+    @Test
+    void aggregateDoesNotInventMissingTotalsOrSilentlyOverflowVolume() {
+        KLineData first = kline("2026-01-02", "10", "11", "9", "10", 100L, "1000", "1");
+        KLineData last = kline("2026-01-05", "10", "11", "9", "10", null, null, null);
+        KLineData month = KLineAggregator.aggregate(List.of(first, last), "month", 1).getFirst();
+        assertNull(month.getVolume()); assertNull(month.getAmount()); assertNull(month.getTurnoverRate());
+        first.setVolume(Long.MAX_VALUE); last.setVolume(1L);
+        assertThrows(ArithmeticException.class, () -> KLineAggregator.aggregate(List.of(first, last), "month", 1));
+    }
+
+    @Test
+    void recentWindowDropsUnknownLeadingBucketButKeepsCurrentBucketAndPreviousClose() {
+        var daily = List.of(
+                kline("2022-08-17", "10", "12", "9", "11", 100L, "1000", "1"),
+                kline("2022-08-31", "11", "13", "10", "12", 100L, "1000", "1"),
+                kline("2022-09-01", "12", "15", "11", "15", 100L, "1000", "1"));
+        var result = KLineAggregator.aggregateRecentWindow(daily, "month", 360);
+        assertEquals(1, result.size());
+        assertEquals(LocalDate.of(2022, 9, 1), result.getFirst().getDate());
+        assertDecimal("12", result.getFirst().getOpen());
+        assertDecimal("25", result.getFirst().getChangePercent());
+        assertEquals(3, KLineAggregator.aggregateRecentWindow(daily, "day", 1000).size());
+        assertEquals(List.of(), KLineAggregator.aggregateRecentWindow(daily, "year", 50));
+        assertEquals(List.of(), KLineAggregator.aggregateRecentWindow(List.of(), "year", 50));
     }
 
     private KLineData kline(

@@ -12,6 +12,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @DisplayName("腾讯指数 K 线解析单元测试")
 class TencentDataSourceKLineTest {
@@ -57,7 +58,7 @@ class TencentDataSourceKLineTest {
     }
 
     @Test
-    @DisplayName("缺少 day 数组时返回空列表")
+    @DisplayName("缺少 day 数组时报告解析失败")
     @SuppressWarnings("unchecked")
     void parseTencentKLineEmptyWhenMissingDayArray() throws Exception {
         TencentDataSource dataSource = new TencentDataSource();
@@ -65,10 +66,10 @@ class TencentDataSourceKLineTest {
                 "parseTencentKLineData", String.class, String.class, String.class);
         parseMethod.setAccessible(true);
 
-        List<KLineData> klines = (List<KLineData>) parseMethod.invoke(
-                dataSource, "sh000985", "day", "{\"code\":0,\"data\":{}}");
+        var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> parseMethod.invoke(dataSource, "sh000985", "day", "{\"code\":0,\"data\":{}}"));
+        assertTrue(failure.getCause() instanceof com.stock.crawler.exception.MarketDataAccessException);
 
-        assertTrue(klines.isEmpty());
     }
 
     @Test
@@ -79,6 +80,28 @@ class TencentDataSourceKLineTest {
         assertTrue(dataSource.supportsKLinePeriod("DAY"));
         assertFalse(dataSource.supportsKLinePeriod("month"));
         assertFalse(dataSource.supportsKLinePeriod("year"));
+    }
+
+    @Test
+    void indexNetworkFailurePropagatesAndStockRequestRemainsUnsupported() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var source = new TencentDataSource((url, policy) -> "", (url, policy) -> {
+            calls.incrementAndGet();
+            throw new java.net.SocketTimeoutException("timeout");
+        });
+        assertTrue(source.getKLineData("sh600519", "day", 5).isEmpty());
+        assertEquals(0, calls.get());
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> source.getKLineData("sh000985", "day", 5));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void incompleteRowDoesNotReturnSuccessfulPrefix() {
+        var source = new TencentDataSource((url, policy) -> "", (url, policy) ->
+                "{\"code\":0,\"data\":{\"sh000985\":{\"day\":[[\"2026-10-01\",\"10\",\"11\",\"12\",\"9\",\"100\"],[\"broken\"]]}}}");
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> source.getKLineData("sh000985", "day", 5));
     }
 
     private static void assertBigDecimalEquals(String expected, BigDecimal actual) {

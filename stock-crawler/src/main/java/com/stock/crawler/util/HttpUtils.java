@@ -3,6 +3,15 @@ package com.stock.crawler.util;
 import com.stock.crawler.exception.ProviderCircuitOpenException;
 import com.stock.crawler.exception.ProviderRateLimitException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import com.stock.crawler.exception.RequestBudgetExceededException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import okhttp3.Call;
+import okhttp3.Callback;
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -31,7 +40,8 @@ public final class HttpUtils {
     private static final Logger log = LoggerFactory.getLogger(HttpUtils.class);
 
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
-            .followRedirects(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .build();
 
@@ -48,13 +58,11 @@ public final class HttpUtils {
     private static final Duration RISK_CONTROL_COOLDOWN = Duration.ofMinutes(30);
     private static final Duration CIRCUIT_OPEN_DURATION = Duration.ofSeconds(60);
     private static final int CIRCUIT_FAILURE_THRESHOLD = 3;
-    private static final Object EASTMONEY_LOCK = new Object();
     private static final long EASTMONEY_MIN_INTERVAL_MS =
             Long.getLong("stockcrawler.eastmoney.minIntervalMs", 2000L);
     private static final Map<String, Long> COOLDOWN_UNTIL_MS = new ConcurrentHashMap<>();
     private static final Map<String, CircuitState> CIRCUIT_STATES = new ConcurrentHashMap<>();
     private static volatile LongSupplier currentTimeMs = System::currentTimeMillis;
-    private static volatile long eastMoneyLastCallAtMs;
 
     private HttpUtils() {}
 
@@ -194,6 +202,7 @@ public final class HttpUtils {
     static void resetProviderStateForTest(LongSupplier timeSupplier) {
         COOLDOWN_UNTIL_MS.clear();
         CIRCUIT_STATES.clear();
+        RateLimiter.resetForTest();
         currentTimeMs = timeSupplier;
     }
 
@@ -251,22 +260,28 @@ public final class HttpUtils {
             Request request,
             String url,
             CrawlerRequestPolicy policy) throws IOException {
-        long deadlineNanos = System.nanoTime() + policy.callDeadline().toNanos();
+        RequestDeadline deadline = policy.deadline() == null
+                ? RequestDeadline.after(policy.callDeadline()) : policy.deadline().limit(policy.callDeadline());
+        long deadlineNanos = deadline.expiresAtNanos();
         ProviderCallFailureException lastException = null;
         boolean eastMoneyRequest = isEastMoneyUrl(url);
 
         for (int attempt = 1; attempt <= policy.maxAttempts(); attempt++) {
+            deadline.remainingNanos();
             checkCooldown(url);
             throttle(url, eastMoneyRequest, deadlineNanos);
+            // Cooldown may have changed while this caller was queued behind another request.
+            checkCooldown(url);
             Duration remaining = remaining(deadlineNanos, url);
-            try (Response response = clientFor(policy, remaining).newCall(request).execute()) {
-                int status = response.code();
+            try {
+                HttpReply response = executeAttempt(clientFor(policy, remaining, deadline).newCall(request), deadline);
+                int status = response.status();
                 if (status == 429) {
-                    Duration cooldown = retryAfter(response.header("Retry-After"));
+                    Duration cooldown = retryAfter(response.retryAfter());
                     startCooldown(url, cooldown);
                     throw new ProviderRateLimitException(providerKey(url), cooldown);
                 }
-                if (status == 403 && isRiskControlResponse(response)) {
+                if (status == 403 && isRiskControlResponse(response.body())) {
                     startCooldown(url, RISK_CONTROL_COOLDOWN);
                     throw new ProviderRateLimitException(
                             providerKey(url), RISK_CONTROL_COOLDOWN);
@@ -283,17 +298,22 @@ public final class HttpUtils {
                             attempt,
                             policy.maxAttempts(),
                             url);
-                } else if (!response.isSuccessful()) {
+                } else if (status < 200 || status >= 300) {
                     throw new NonRetryableHttpException("HTTP " + status + " from: " + url);
                 } else {
                     if (response.body() == null) {
                         throw new NonRetryableHttpException("Response body is null from: " + url);
                     }
-                    return response.body().bytes();
+                    return response.body();
                 }
             } catch (ProviderRateLimitException | NonRetryableHttpException exception) {
                 throw exception;
             } catch (IOException exception) {
+                // Cancellation is a caller outcome, not a provider failure or a reason to retry.
+                if (Thread.currentThread().isInterrupted() || exception instanceof RequestBudgetExceededException) throw exception;
+                if (deadline.expired()) {
+                    throw new RequestBudgetExceededException("HTTP attempt deadline exceeded", exception);
+                }
                 lastException = new ProviderCallFailureException(
                         "Network error [attempt " + attempt + "/" + policy.maxAttempts()
                                 + "]: " + url,
@@ -317,19 +337,66 @@ public final class HttpUtils {
                         "Request failed after " + policy.maxAttempts() + " attempts: " + url);
     }
 
-    private static boolean isRiskControlResponse(Response response) throws IOException {
-        String body = response.peekBody(RISK_CONTROL_BODY_PEEK_BYTES)
-                .string()
-                .toLowerCase(Locale.ROOT);
+    private record HttpReply(int status, String retryAfter, byte[] body) {}
+
+    /** Includes dispatcher queue and response-body reads; interruption cancels the actual call. */
+    private static HttpReply executeAttempt(Call call, RequestDeadline deadline) throws IOException {
+        CompletableFuture<HttpReply> reply = new CompletableFuture<>();
+        deadline.remainingNanos();
+        call.enqueue(new Callback() {
+            @Override public void onFailure(Call ignored, IOException error) {
+                reply.completeExceptionally(error);
+            }
+            @Override public void onResponse(Call ignored, Response response) {
+                try (response) {
+                    byte[] body = response.body() == null ? null : response.code() == 403
+                            ? response.peekBody(RISK_CONTROL_BODY_PEEK_BYTES).bytes()
+                            : response.isSuccessful() ? response.body().bytes() : new byte[0];
+                    reply.complete(new HttpReply(response.code(), response.header("Retry-After"), body));
+                } catch (IOException | RuntimeException error) {
+                    reply.completeExceptionally(error);
+                }
+            }
+        });
+        try {
+            HttpReply result = reply.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+            deadline.remainingNanos();
+            return result;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Crawler HTTP call interrupted");
+        } catch (TimeoutException ex) {
+            throw new RequestBudgetExceededException("Crawler HTTP call deadline exceeded");
+        } catch (ExecutionException ex) {
+            if (ex.getCause() instanceof IOException io) throw io;
+            throw new IOException("Crawler HTTP response failed", ex.getCause());
+        } finally {
+            if (!reply.isDone() || Thread.currentThread().isInterrupted() || deadline.expired()) {
+                reply.cancel(false);
+                call.cancel();
+            }
+        }
+    }
+
+    private static boolean isRiskControlResponse(byte[] bytes) {
+        String body = bytes == null ? "" : new String(bytes, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
         return body.contains("hit risk") || body.contains("\"iscaptchaenabled\":true");
     }
 
     private static OkHttpClient clientFor(
             CrawlerRequestPolicy policy,
-            Duration remaining) {
+            Duration remaining, RequestDeadline deadline) {
         Duration connectTimeout = min(policy.connectTimeout(), remaining);
         Duration readTimeout = min(policy.readTimeout(), remaining);
+        AtomicInteger networkAttempts = new AtomicInteger();
         return CLIENT.newBuilder()
+                .addNetworkInterceptor(chain -> {
+                    deadline.remainingNanos();
+                    if (networkAttempts.incrementAndGet() > 1) {
+                        throw new NonRetryableHttpException("Automatic HTTP follow-up exceeds attempt budget");
+                    }
+                    return chain.proceed(chain.request());
+                })
                 .connectTimeout(connectTimeout)
                 .readTimeout(readTimeout)
                 .writeTimeout(readTimeout)
@@ -340,8 +407,9 @@ public final class HttpUtils {
 
     private static Duration remaining(long deadlineNanos, String url) throws IOException {
         long remainingNanos = deadlineNanos - System.nanoTime();
-        if (remainingNanos <= 0L) {
-            throw new IOException("Request deadline exceeded: " + url);
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Crawler request interrupted");
+        if (remainingNanos < 1_000_000L) {
+            throw new RequestBudgetExceededException("Request deadline exceeded: " + url);
         }
         return Duration.ofNanos(remainingNanos);
     }
@@ -358,7 +426,7 @@ public final class HttpUtils {
         long remainingMs = Duration.ofNanos(Math.max(0L, deadlineNanos - System.nanoTime()))
                 .toMillis();
         if (delayMs >= remainingMs) {
-            throw new IOException("Request deadline exceeded before retry: " + url);
+            throw new RequestBudgetExceededException("Request deadline exceeded before retry: " + url);
         }
         try {
             Thread.sleep(delayMs);
@@ -380,31 +448,9 @@ public final class HttpUtils {
     }
 
     private static void throttleEastMoney(long deadlineNanos) throws IOException {
-        synchronized (EASTMONEY_LOCK) {
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-                throw new IOException(
-                        "Request deadline exhausted while waiting for EastMoney throttle");
-            }
-            long jitterMs = ThreadLocalRandom.current().nextLong(100L, 501L);
-            long targetIntervalMs = EASTMONEY_MIN_INTERVAL_MS + jitterMs;
-            long elapsedMs = System.currentTimeMillis() - eastMoneyLastCallAtMs;
-            if (elapsedMs < targetIntervalMs) {
-                long sleepMs = targetIntervalMs - elapsedMs;
-                if (sleepMs >= Duration.ofNanos(remainingNanos).toMillis()) {
-                    throw new IOException(
-                            "Request deadline exhausted while throttling EastMoney");
-                }
-                try {
-                    Thread.sleep(sleepMs);
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(
-                            "EastMoney request interrupted while throttling", exception);
-                }
-            }
-            eastMoneyLastCallAtMs = System.currentTimeMillis();
-        }
+        long intervalMs = Math.max(0L, Math.min(60_000L, EASTMONEY_MIN_INTERVAL_MS))
+                + ThreadLocalRandom.current().nextLong(100L, 501L);
+        RateLimiter.acquire("eastmoney.com", TimeUnit.MILLISECONDS.toNanos(intervalMs), deadlineNanos);
     }
 
     private static void checkCooldown(String url) throws IOException {
@@ -431,7 +477,7 @@ public final class HttpUtils {
             return DEFAULT_RATE_LIMIT_COOLDOWN;
         }
         try {
-            return Duration.ofSeconds(Math.max(0L, Long.parseLong(value.trim())));
+            return Duration.ofSeconds(Math.min(86_400L, Math.max(0L, Long.parseLong(value.trim()))));
         } catch (NumberFormatException ignored) {
             try {
                 Instant retryAt = ZonedDateTime.parse(
@@ -439,7 +485,7 @@ public final class HttpUtils {
                         .toInstant();
                 Duration duration = Duration.between(
                         Instant.ofEpochMilli(currentTimeMs.getAsLong()), retryAt);
-                return duration.isNegative() ? Duration.ZERO : duration;
+                return duration.isNegative() ? Duration.ZERO : min(duration, Duration.ofDays(1));
             } catch (DateTimeParseException ignoredAgain) {
                 return DEFAULT_RATE_LIMIT_COOLDOWN;
             }

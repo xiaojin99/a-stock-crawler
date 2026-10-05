@@ -1,6 +1,9 @@
 package com.stock.crawler.datasource;
 
 import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.PriceAdjustment;
+import com.stock.crawler.kline.KLineInstruments;
+import com.stock.crawler.kline.KLineValidator;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
@@ -39,7 +42,7 @@ public class SinaDataSource implements MarketDataSource {
     // 新浪 K 线 API: scale=240(日K), 1200(周K), 5200(月K)
     private static final String SINA_KLINE_URL =
             "http://quotes.sina.cn/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData?symbol=%s&scale=%d&ma=no&datalen=%d";
-    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final DateTimeFormatter QUOTE_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -177,18 +180,31 @@ public class SinaDataSource implements MarketDataSource {
 
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days) {
+        return getKLineData(stockCode, period, days, CrawlerRequestPolicy.interactive());
+    }
+
+    @Override
+    public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
         try {
             int scale = getSinaScale(period);
-            String url = String.format(SINA_KLINE_URL, stockCode, scale, days);
+            int count = Math.min(Math.max(1, days), maxDailyKLineBars());
+            String url = String.format(SINA_KLINE_URL, stockCode, scale, count);
             String body = httpBodyFetcher.get(
                     url,
                     Map.of("Referer", "http://finance.sina.com.cn"),
-                    CrawlerRequestPolicy.interactive());
-            return parseSinaKLineData(stockCode, period, body);
+                    policy);
+            String actualPeriod = scale == 1200 ? "week" : scale == 5200 ? "month" : "day";
+            return parseSinaKLineData(stockCode, actualPeriod, body);
         } catch (Exception ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "Sina K-line request or parsing failed", ex);
         }
+    }
+
+    /** 客户端保守预算：1000 根已实测；不宣称是上游协议的最大值。 */
+    @Override
+    public int maxDailyKLineBars() {
+        return 1_000;
     }
 
     @Override
@@ -209,10 +225,10 @@ public class SinaDataSource implements MarketDataSource {
         if (period == null || period.isBlank()) {
             return 240;
         }
-        return switch (period.toLowerCase()) {
+        return switch (period.trim().toLowerCase(java.util.Locale.ROOT)) {
             case "day", "daily" -> 240;
-            case "week", "weekly" -> 1200;
-            case "month", "monthly" -> 5200;
+            case "week", "weekly", "w" -> 1200;
+            case "month", "monthly", "m" -> 5200;
             default -> 240;
         };
     }
@@ -229,29 +245,31 @@ public class SinaDataSource implements MarketDataSource {
         int start = body.indexOf("([");
         int end = body.indexOf("])");
         if (start == -1 || end == -1) {
-            return klineList;
+            throw new IOException("Sina K-line response structure is invalid");
         }
         String json = body.substring(start + 1, end + 1);
 
         JsonNode array = objectMapper.readTree(json);
         if (!array.isArray()) {
-            return klineList;
+            throw new IOException("Sina K-line response structure is invalid");
         }
 
         for (JsonNode node : array) {
             KLineData kline = KLineData.builder()
                     .code(stockCode)
                     .date(LocalDate.parse(node.path("day").asText(), KLINE_DATE))
-                    .open(ParseUtils.parseBigDecimal(textValue(node, "open", "0")))
-                    .high(ParseUtils.parseBigDecimal(textValue(node, "high", "0")))
-                    .low(ParseUtils.parseBigDecimal(textValue(node, "low", "0")))
-                    .close(ParseUtils.parseBigDecimal(textValue(node, "close", "0")))
-                    .volume(node.path("volume").asLong(0))
+                    .open(ParseUtils.parseRequiredBigDecimal(textValue(node, "open", null)))
+                    .high(ParseUtils.parseRequiredBigDecimal(textValue(node, "high", null)))
+                    .low(ParseUtils.parseRequiredBigDecimal(textValue(node, "low", null)))
+                    .close(ParseUtils.parseRequiredBigDecimal(textValue(node, "close", null)))
+                    .volume(ParseUtils.parseNullableLong(textValue(node, "volume", null)))
+                    .adjustment(KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
+                            : KLineInstruments.isMainlandStock(stockCode) ? PriceAdjustment.UNADJUSTED : PriceAdjustment.UNKNOWN)
                     .period(period)
                     .build();
             klineList.add(kline);
         }
-        return klineList;
+        return KLineValidator.validateAndCopy(klineList, stockCode, period);
     }
 
     private String textValue(JsonNode parent, String fieldName, String defaultValue) {

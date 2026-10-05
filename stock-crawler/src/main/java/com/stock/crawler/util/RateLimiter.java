@@ -1,9 +1,12 @@
 package com.stock.crawler.util;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import com.stock.crawler.exception.RequestBudgetExceededException;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -22,8 +25,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class RateLimiter {
 
-    private static final Logger log = LoggerFactory.getLogger(RateLimiter.class);
-
     /** 各域名的最小请求间隔（毫秒） */
     private static final Map<String, Long> DOMAIN_INTERVALS = Map.of(
             "eastmoney.com", 2000L,
@@ -41,11 +42,16 @@ public final class RateLimiter {
     /** 抖动系数：实际等待 = 最小间隔 × (1 + jitter × random) */
     private static final double JITTER_FACTOR = 0.3;
 
-    /** 每个域名最后一次请求的时间戳 */
+    /** 每个域名最后一次请求的单调时钟时间 */
     private static final ConcurrentHashMap<String, Long> lastCallTime = new ConcurrentHashMap<>();
 
     /** 每个域名的锁对象，用于串行化同域名的限速判断 */
-    private static final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ReentrantLock> locks = new ConcurrentHashMap<>();
+
+    static void resetForTest() {
+        lastCallTime.clear();
+        locks.clear();
+    }
 
     private RateLimiter() {
     }
@@ -66,34 +72,43 @@ public final class RateLimiter {
         long jitter = (long) (minInterval * JITTER_FACTOR * Math.random());
         long targetInterval = minInterval + jitter;
 
-        Object lock = locks.computeIfAbsent(domain, d -> new Object());
-        synchronized (lock) {
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-                throw new IOException(
-                        "Request deadline exhausted while waiting for domain: " + domain);
-            }
-            long now = System.currentTimeMillis();
+        acquire(domain, Duration.ofMillis(targetInterval).toNanos(), deadlineNanos);
+    }
+
+    /** Shared by ordinary domains and the EastMoney domain family. Waiting for the lock is bounded too. */
+    static void acquire(String domain, long intervalNanos, long deadlineNanos) throws IOException {
+        ReentrantLock lock = locks.computeIfAbsent(domain, d -> new ReentrantLock());
+        boolean acquired = false;
+        try {
+            long remaining = remaining(deadlineNanos);
+            acquired = lock.tryLock(remaining, TimeUnit.NANOSECONDS);
+            if (!acquired) throw new RequestBudgetExceededException("Deadline exhausted waiting for provider throttle");
+            long now = System.nanoTime();
             Long last = lastCallTime.get(domain);
             if (last != null) {
-                long elapsed = now - last;
-                if (elapsed < targetInterval) {
-                    long sleepMs = targetInterval - elapsed;
-                    if (sleepMs >= Duration.ofNanos(remainingNanos).toMillis()) {
-                        throw new IOException(
-                                "Request deadline exhausted while throttling domain: " + domain);
+                long wait = intervalNanos - (now - last);
+                if (wait > 0) {
+                    if (wait >= remaining(deadlineNanos)) {
+                        throw new RequestBudgetExceededException("Deadline exhausted before provider throttle slot");
                     }
-                    log.debug("rate_limiter domain={} sleepMs={}", domain, sleepMs);
-                    try {
-                        Thread.sleep(sleepMs);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Rate limiter interrupted for domain: " + domain, e);
-                    }
+                    TimeUnit.NANOSECONDS.sleep(wait);
                 }
             }
-            lastCallTime.put(domain, System.currentTimeMillis());
+            remaining(deadlineNanos);
+            lastCallTime.put(domain, System.nanoTime());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Provider throttle interrupted");
+        } finally {
+            if (acquired) lock.unlock();
         }
+    }
+
+    private static long remaining(long deadlineNanos) throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Provider throttle interrupted");
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) throw new RequestBudgetExceededException("Provider throttle deadline exceeded");
+        return remaining;
     }
 
     /**
@@ -113,9 +128,9 @@ public final class RateLimiter {
         if (host == null) {
             return "unknown";
         }
-        host = host.toLowerCase();
+        host = host.toLowerCase(Locale.ROOT);
         for (String known : DOMAIN_INTERVALS.keySet()) {
-            if (host.contains(known)) {
+            if ((host.equals(known) || host.endsWith("." + known))) {
                 return known;
             }
         }

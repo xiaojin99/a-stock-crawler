@@ -4,18 +4,101 @@ import com.stock.crawler.datasource.EastMoneyDataSource;
 import com.stock.crawler.datasource.MarketDataSource;
 import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.StockQuote;
+import com.stock.crawler.exception.MarketDataAccessException;
+import com.stock.crawler.exception.RequestBudgetExceededException;
+import com.stock.crawler.util.CrawlerRequestPolicy;
+import com.stock.crawler.util.RequestDeadline;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("股票行情聚合服务测试")
 class StockMarketServiceTest {
+
+    @Test
+    void fallbackSharesOuterDeadlineAndExplicitAttemptPolicy() {
+        var captured = new AtomicReference<CrawlerRequestPolicy>();
+        var first = new TrackingKLineDataSource(List.of(), 1) {
+            @Override public List<KLineData> getKLineData(String code, String period, int days, CrawlerRequestPolicy policy) {
+                captured.set(policy);
+                throw new MarketDataAccessException("first", "kline", "socket timeout",
+                        new java.net.SocketTimeoutException());
+            }
+        };
+        var second = new TrackingKLineDataSource(List.of(), 2) {
+            @Override public List<KLineData> getKLineData(String code, String period, int days, CrawlerRequestPolicy policy) {
+                assertSame(captured.get(), policy);
+                assertNotNull(policy.deadline());
+                assertEquals(1, policy.maxAttempts());
+                return List.of(kline("2026-01-02", "12"));
+            }
+        };
+        var service = new StockMarketService(List.of(first, second), new TechnicalIndicatorService());
+        assertEquals(1, service.getKLineData("sz300750", "day", 2, CrawlerRequestPolicy.interactive()).size());
+    }
+
+    @Test
+    void lateProviderSuccessIsNeitherReturnedNorCachedAndNeverFallsBack() {
+        var slow = new TrackingKLineDataSource(List.of(), 1) {
+            @Override public List<KLineData> getKLineData(String code, String period, int days, CrawlerRequestPolicy policy) {
+                expire(policy.deadline());
+                return List.of(kline("2026-01-02", "12"));
+            }
+        };
+        var unused = new TrackingKLineDataSource(List.of(), 2);
+        var service = new StockMarketService(List.of(slow, unused), new TechnicalIndicatorService());
+        for (int i = 0; i < 2; i++) {
+            var policy = CrawlerRequestPolicy.interactive().withDeadline(RequestDeadline.after(Duration.ofMillis(40)));
+            var failure = assertThrows(MarketDataAccessException.class,
+                    () -> service.getKLineData("sz300750", "day", 2, policy));
+            assertInstanceOf(RequestBudgetExceededException.class, failure.getCause());
+        }
+        assertEquals(0, unused.callCount);
+    }
+
+    @Test
+    void expiredRequestCannotUseCacheOrStartProvider() {
+        var source = new TrackingKLineDataSource(List.of(kline("2026-01-02", "12")), 1);
+        var service = new StockMarketService(List.of(source), new TechnicalIndicatorService());
+        assertEquals(1, service.getKLineData("sz300750", "day", 2).size());
+        var policy = CrawlerRequestPolicy.interactive().withDeadline(RequestDeadline.after(Duration.ofMillis(10)));
+        expire(policy.deadline());
+        assertThrows(MarketDataAccessException.class, () -> service.getKLineData("sz300750", "day", 2, policy));
+        assertEquals(1, source.callCount);
+    }
+
+    @Test
+    void cancellationPreservesInterruptAndDoesNotFallback() {
+        var interrupted = new TrackingKLineDataSource(List.of(), 1) {
+            @Override public List<KLineData> getKLineData(String code, String period, int days, CrawlerRequestPolicy policy) {
+                throw new MarketDataAccessException("first", "kline", "cancelled", new InterruptedException());
+            }
+        };
+        var unused = new TrackingKLineDataSource(List.of(), 2);
+        var service = new StockMarketService(List.of(interrupted, unused), new TechnicalIndicatorService());
+        try {
+            assertThrows(MarketDataAccessException.class, () -> service.getKLineData("sz300750", "day", 2));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(0, unused.callCount);
+        } finally { Thread.interrupted(); }
+    }
+
+    private static void expire(RequestDeadline deadline) {
+        try {
+            if (!deadline.expired()) TimeUnit.NANOSECONDS.sleep(deadline.remainingNanos() + TimeUnit.MILLISECONDS.toNanos(5));
+        } catch (java.io.InterruptedIOException | InterruptedException ex) {
+            throw new AssertionError(ex);
+        }
+    }
 
     @Test
     @DisplayName("实时行情缺少估值字段时不应同步调用东财补充")
@@ -54,6 +137,7 @@ class StockMarketServiceTest {
     void aggregatesMonthlyKlineWithDailySourceFallback() {
         TrackingKLineDataSource emptySource = new TrackingKLineDataSource(List.of(), 1);
         TrackingKLineDataSource dailySource = new TrackingKLineDataSource(List.of(
+                kline("2023-12-29", "9"),
                 kline("2024-01-31", "10"),
                 kline("2024-02-01", "11"),
                 kline("2024-02-29", "12")
@@ -73,6 +157,19 @@ class StockMarketServiceTest {
         assertEquals(69, dailySource.requestedDays);
     }
 
+    @Test
+    void longHistoryUsesSourceBudgetAndDoesNotExposePartialFirstMonth() {
+        var source = new TrackingKLineDataSource(List.of(
+                kline("2022-08-17", "10"), kline("2022-09-30", "12")), 1) {
+            @Override public int maxDailyKLineBars() { return 1000; }
+        };
+        var service = new StockMarketService(List.of(source), new TechnicalIndicatorService());
+        var result = service.getKLineData("sz300750", "month", 360);
+        assertEquals(1000, ((TrackingKLineDataSource) source).requestedDays);
+        assertEquals(1, result.size());
+        assertEquals(LocalDate.of(2022, 9, 30), result.getFirst().getDate());
+    }
+
     private KLineData kline(String date, String close) {
         BigDecimal price = new BigDecimal(close);
         return KLineData.builder()
@@ -87,6 +184,20 @@ class StockMarketServiceTest {
                 .turnoverRate(BigDecimal.ONE)
                 .period("day")
                 .build();
+    }
+
+    @Test
+    void rejectsDuplicatePrimaryAndDoesNotLetCallersMutateCachedFallback() {
+        var duplicate = new TrackingKLineDataSource(List.of(
+                kline("2026-01-02", "10"), kline("2026-01-02", "10")), 1);
+        var good = new TrackingKLineDataSource(List.of(kline("2026-01-02", "12")), 2);
+        var service = new StockMarketService(List.of(duplicate, good), new TechnicalIndicatorService());
+        var first = service.getKLineData("sz300750", "day", 5);
+        assertEquals(new BigDecimal("12"), first.getFirst().getClose());
+        first.getFirst().setClose(BigDecimal.ZERO); first.clear();
+        var second = service.getKLineData("sz300750", "day", 5);
+        assertEquals(new BigDecimal("12"), second.getFirst().getClose());
+        assertEquals(1, duplicate.callCount); assertEquals(1, good.callCount);
     }
 
     private static class QuoteOnlyDataSource implements MarketDataSource {

@@ -244,6 +244,18 @@ for (KLineData k : klines) {
 }
 ```
 
+K 线默认入口为整轮主备切换设置 **10 秒共享预算**，每个来源使用 `interactive()` 策略，最多一次 HTTP 尝试。限流等待、HTTP 和换源消耗同一预算；取消或预算耗尽抛出 `MarketDataAccessException`，不会伪装为空列表，也不会缓存迟到结果。技术指标入口通过该 K 线入口读取数据，同样受此约束。
+
+需要显式指定整轮预算时，可传入请求策略：
+
+```java
+var policy = CrawlerRequestPolicy.interactive()
+        .withDeadline(RequestDeadline.after(Duration.ofSeconds(8)));
+List<KLineData> data = marketService.getKLineData("sh600519", "day", 60, policy);
+```
+
+上述类型分别来自 `com.stock.crawler.util` 和 `java.time.Duration`。若四参数入口的 policy 没有 deadline，则以 `policy.callDeadline()` 创建整轮预算。普通来源故障在剩余预算内继续换源；自定义适配器必须实现带 policy 的重载并将预算传递给底层 I/O，兼容旧入口的默认重载只能拒绝迟到结果，不能强制停止任意阻塞实现。报价、新闻等其他入口尚未全面接入此业务预算。
+
 ### 3. 技术指标
 
 ```java

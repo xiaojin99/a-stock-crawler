@@ -4,6 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.PriceAdjustment;
+import com.stock.crawler.model.VolumeUnit;
+import com.stock.crawler.kline.KLineInstruments;
+import com.stock.crawler.kline.KLineValidator;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
@@ -85,6 +89,11 @@ public class EastMoneyDataSource implements MarketDataSource {
 
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days) {
+        return getKLineData(stockCode, period, days, CrawlerRequestPolicy.interactive());
+    }
+
+    @Override
+    public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
         try {
             String secId = convertToSecId(stockCode);
             int periodCode = getPeriodCode(period);
@@ -93,8 +102,9 @@ public class EastMoneyDataSource implements MarketDataSource {
             String body = httpBodyFetcher.getEastMoney(
                     url,
                     Map.of("Referer", "https://quote.eastmoney.com/"),
-                    CrawlerRequestPolicy.interactive());
-            return parseKLineData(stockCode, period, body);
+                    policy);
+            String actualPeriod = periodCode == PERIOD_WEEK ? "week" : periodCode == PERIOD_MONTH ? "month" : "day";
+            return parseKLineData(stockCode, actualPeriod, body);
         } catch (IOException ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "EastMoney K-line request failed", ex);
@@ -113,41 +123,42 @@ public class EastMoneyDataSource implements MarketDataSource {
         JsonNode data = root.path("data");
 
         if (data.isMissingNode() || data.isNull()) {
-            return klineList;
+            throw new IOException("EastMoney K-line data or klines is missing");
         }
 
         JsonNode klines = data.path("klines");
         if (!klines.isArray()) {
-            return klineList;
+            throw new IOException("EastMoney K-line data or klines is missing");
         }
 
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+        DateTimeFormatter formatter = DateTimeFormatter.ISO_LOCAL_DATE;
 
         for (JsonNode klineNode : klines) {
             String klineStr = klineNode.asText();
-            String[] fields = klineStr.split(",");
+            String[] fields = klineStr.split(",", -1);
 
-            if (fields.length < 6) {
-                continue;
-            }
+            if (!klineNode.isTextual() || fields.length < 6) throw new IOException("EastMoney K-line row is incomplete");
 
             KLineData kline = KLineData.builder()
                     .code(stockCode)
                     .date(LocalDate.parse(fields[0], formatter))
-                    .open(ParseUtils.parseBigDecimal(fields[1]))
-                    .close(ParseUtils.parseBigDecimal(fields[2]))
-                    .high(ParseUtils.parseBigDecimal(fields[3]))
-                    .low(ParseUtils.parseBigDecimal(fields[4]))
-                    .volume(ParseUtils.parseLong(fields[5]))
-                    .amount(fields.length > 6 ? ParseUtils.parseBigDecimal(fields[6]) : BigDecimal.ZERO)
-                    .changePercent(fields.length > 7 ? ParseUtils.parseBigDecimal(fields[7]) : BigDecimal.ZERO)
-                    .turnoverRate(fields.length > 8 ? ParseUtils.parseBigDecimal(fields[8]) : BigDecimal.ZERO)
+                    .open(ParseUtils.parseRequiredBigDecimal(fields[1]))
+                    .close(ParseUtils.parseRequiredBigDecimal(fields[2]))
+                    .high(ParseUtils.parseRequiredBigDecimal(fields[3]))
+                    .low(ParseUtils.parseRequiredBigDecimal(fields[4]))
+                    .volume(ParseUtils.parseNullableLong(fields[5]))
+                    .amount(fields.length > 6 ? ParseUtils.parseNullableBigDecimal(fields[6]) : null)
+                    .changePercent(fields.length > 8 ? ParseUtils.parseNullableBigDecimal(fields[8]) : null)
+                    .turnoverRate(fields.length > 10 ? ParseUtils.parseNullableBigDecimal(fields[10]) : null)
+                    .adjustment(KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
+                            : KLineInstruments.isMainlandStock(stockCode) ? PriceAdjustment.QFQ : PriceAdjustment.UNKNOWN)
+                    .volumeUnit(KLineInstruments.isMainlandStock(stockCode) ? VolumeUnit.LOT : VolumeUnit.UNKNOWN)
                     .period(period)
                     .build();
 
             klineList.add(kline);
         }
-        return klineList;
+        return KLineValidator.validateAndCopy(klineList, stockCode, period);
     }
 
     private String unwrapJsonBody(String body) {
@@ -186,10 +197,10 @@ public class EastMoneyDataSource implements MarketDataSource {
         if (period == null || period.isBlank()) {
             return PERIOD_DAY;
         }
-        return switch (period.toLowerCase()) {
+        return switch (period.trim().toLowerCase(java.util.Locale.ROOT)) {
             case "day", "daily" -> PERIOD_DAY;
-            case "week", "weekly" -> PERIOD_WEEK;
-            case "month", "monthly" -> PERIOD_MONTH;
+            case "week", "weekly", "w" -> PERIOD_WEEK;
+            case "month", "monthly", "m" -> PERIOD_MONTH;
             default -> PERIOD_DAY;
         };
     }

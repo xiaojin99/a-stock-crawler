@@ -2,6 +2,7 @@ package com.stock.crawler.datasource;
 
 import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.StockQuote;
+import com.stock.crawler.util.CrawlerRequestPolicy;
 
 import java.util.List;
 
@@ -33,6 +34,11 @@ public interface MarketDataSource {
      */
     List<KLineData> getKLineData(String stockCode, String period, int days);
 
+    /** Budget-aware entry point. Custom adapters must override to bound their own I/O. */
+    default List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
+        return getKLineData(stockCode, period, days);
+    }
+
     /**
      * 是否支持实时行情。
      */
@@ -45,6 +51,14 @@ public interface MarketDataSource {
      */
     default boolean supportsKLinePeriod(String period) {
         return true;
+    }
+
+    /**
+     * 单次日 K 请求的客户端上限；返回值不保证历史覆盖完整。
+     * 编排层和直接适配器均须遵守。默认沿用聚合器的总预算。
+     */
+    default int maxDailyKLineBars() {
+        return 13_000;
     }
 
     /**

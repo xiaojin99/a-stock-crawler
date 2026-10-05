@@ -4,18 +4,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.model.KLineData;
+import com.stock.crawler.kline.KLineValidator;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.util.ParseUtils;
-import com.stock.crawler.util.RateLimiter;
+import com.stock.crawler.util.HttpUtils;
+import com.stock.crawler.util.CrawlerRequestPolicy;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -36,11 +34,19 @@ public class BaiduKLineDataSource implements MarketDataSource {
                     + "?all=1&isIndex=%s&isBk=false&isBlock=false&isFutures=false"
                     + "&isStock=%s&newFormat=1&group=quotation_kline_ab&finClientType=pc"
                     + "&code=%s&ktype=1";
-    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ISO_LOCAL_DATE;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    private final HttpBodyFetcher httpBodyFetcher;
+
+    public BaiduKLineDataSource() { this(HttpUtils::get); }
+
+    BaiduKLineDataSource(HttpBodyFetcher httpBodyFetcher) { this.httpBodyFetcher = httpBodyFetcher; }
+
+    @FunctionalInterface
+    interface HttpBodyFetcher {
+        String get(String url, Map<String, String> headers, CrawlerRequestPolicy policy) throws IOException;
+    }
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Override
@@ -65,6 +71,11 @@ public class BaiduKLineDataSource implements MarketDataSource {
 
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days) {
+        return getKLineData(stockCode, period, days, CrawlerRequestPolicy.interactive());
+    }
+
+    @Override
+    public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
         if (!supportsPeriod(period)) {
             return new ArrayList<>();
         }
@@ -74,12 +85,11 @@ public class BaiduKLineDataSource implements MarketDataSource {
         try {
             String code = stripCodePrefix(stockCode);
             String url = String.format(BAIDU_KLINE_URL, false, true, code);
-            String body = getWithJdkHttpClient(url);
+            String body = httpBodyFetcher.get(url, Map.of(
+                    "Accept", "application/vnd.finance-web.v1+json",
+                    "Origin", "https://gushitong.baidu.com",
+                    "Referer", "https://gushitong.baidu.com/"), policy);
             return parseKLineData(stockCode, normalizePeriod(period), days, body);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            throw new MarketDataAccessException(
-                    getName(), "kline", "Baidu K-line request interrupted", ex);
         } catch (IOException ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "Baidu K-line request failed", ex);
@@ -87,23 +97,6 @@ public class BaiduKLineDataSource implements MarketDataSource {
             throw new MarketDataAccessException(
                     getName(), "kline", "Baidu K-line response parsing failed", ex);
         }
-    }
-
-    private String getWithJdkHttpClient(String url) throws IOException, InterruptedException {
-        RateLimiter.throttle(url);
-        HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(15))
-                .header("User-Agent", "Mozilla/5.0")
-                .header("Accept", "application/vnd.finance-web.v1+json")
-                .header("Origin", "https://gushitong.baidu.com")
-                .header("Referer", "https://gushitong.baidu.com/")
-                .GET()
-                .build();
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IOException("HTTP " + response.statusCode() + " from: " + url);
-        }
-        return response.body();
     }
 
     private boolean supportsPeriod(String period) {
@@ -130,37 +123,34 @@ public class BaiduKLineDataSource implements MarketDataSource {
         }
 
         JsonNode marketDataNode = root.path("Result").path("newMarketData").path("marketData");
-        if (!marketDataNode.isTextual() || marketDataNode.asText().isBlank()) {
-            return new ArrayList<>();
-        }
+        if (!marketDataNode.isTextual()) throw new IOException("Baidu K-line marketData is missing");
+        if (marketDataNode.asText().isBlank()) return new ArrayList<>();
 
         String[] rows = marketDataNode.asText().split(";");
-        int start = Math.max(0, rows.length - Math.max(days, 0));
         List<KLineData> klineList = new ArrayList<>();
-        for (int i = start; i < rows.length; i++) {
+        for (int i = 0; i < rows.length; i++) {
             String row = rows[i];
             if (row == null || row.isBlank()) {
                 continue;
             }
-            String[] fields = row.split(",");
-            if (fields.length < 11) {
-                continue;
-            }
+            String[] fields = row.split(",", -1);
+            if (fields.length < 11) throw new IOException("Baidu K-line row is incomplete");
             klineList.add(KLineData.builder()
                     .code(stockCode)
                     .date(LocalDate.parse(fields[1], KLINE_DATE))
-                    .open(ParseUtils.parseBigDecimal(fields[2]))
-                    .close(ParseUtils.parseBigDecimal(fields[3]))
-                    .volume(ParseUtils.parseLong(fields[4]))
-                    .high(ParseUtils.parseBigDecimal(fields[5]))
-                    .low(ParseUtils.parseBigDecimal(fields[6]))
-                    .amount(ParseUtils.parseBigDecimal(fields[7]))
-                    .changePercent(ParseUtils.parseBigDecimal(fields[9]))
-                    .turnoverRate(ParseUtils.parseBigDecimal(fields[10]))
+                    .open(ParseUtils.parseRequiredBigDecimal(fields[2]))
+                    .close(ParseUtils.parseRequiredBigDecimal(fields[3]))
+                    .volume(ParseUtils.parseNullableLong(fields[4]))
+                    .high(ParseUtils.parseRequiredBigDecimal(fields[5]))
+                    .low(ParseUtils.parseRequiredBigDecimal(fields[6]))
+                    .amount(ParseUtils.parseNullableBigDecimal(fields[7]))
+                    .changePercent(ParseUtils.parseNullableBigDecimal(fields[9]))
+                    .turnoverRate(ParseUtils.parseNullableBigDecimal(fields[10]))
                     .period(period)
                     .build());
         }
-        return klineList;
+        List<KLineData> validated = KLineValidator.validateAndCopy(klineList, stockCode, period);
+        return new ArrayList<>(validated.subList(Math.max(0, validated.size() - Math.max(0, days)), validated.size()));
     }
 
     private String stripCodePrefix(String stockCode) {
