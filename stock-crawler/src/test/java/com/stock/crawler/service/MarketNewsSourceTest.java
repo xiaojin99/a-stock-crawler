@@ -137,6 +137,28 @@ class MarketNewsSourceTest {
         assertEquals(Duration.ofMinutes(2), exception.getRetryAfter());
     }
 
+    @Test
+    void failuresAreDistinctFromValidEmptyListsAndAggregateContinues() {
+        MarketNewsService failed = new MarketNewsService((url, headers, policy) -> {
+            throw new IOException("offline");
+        }, new StubStockIntelligenceService());
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> failed.fetchNews(MarketNewsSource.CLS, 10));
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> failed.fetchNews(MarketNewsSource.BAIDU_EXPRESS, 10));
+        failed.refreshHotNewsCache();
+        assertEquals(1, failed.listHotNews(null, 10).size());
+        MarketNewsService malformed = new MarketNewsService(new RecordingNewsHttpClient("{}"), new StubStockIntelligenceService());
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> malformed.fetchNews(MarketNewsSource.CLS, 10));
+        assertThrows(com.stock.crawler.exception.MarketDataAccessException.class,
+                () -> malformed.fetchNews(MarketNewsSource.BAIDU_EXPRESS, 10));
+        MarketNewsService empty = new MarketNewsService((url, headers, policy) -> url.contains("cls.cn")
+                ? "{\"data\":{\"roll_data\":[]}}" : "{\"Result\":{\"content\":{\"list\":[]}}}", new StubStockIntelligenceService());
+        assertTrue(empty.fetchNews(MarketNewsSource.CLS, 10).isEmpty());
+        assertTrue(empty.fetchNews(MarketNewsSource.BAIDU_EXPRESS, 10).isEmpty());
+    }
+
     private static final class RecordingNewsHttpClient implements MarketNewsHttpClient {
 
         private final String response;

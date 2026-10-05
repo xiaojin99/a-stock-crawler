@@ -210,7 +210,7 @@ public class StockIntelligenceService {
         JsonNode list = root.path("data").path("fastNewsList");
         List<MarketNewsItem> results = new ArrayList<>();
         if (!list.isArray()) {
-            return results;
+            throw new IOException("Missing EastMoney global news list");
         }
         for (JsonNode item : list) {
             results.add(MarketNewsItem.builder()

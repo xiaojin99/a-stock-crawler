@@ -181,3 +181,10 @@ API 返回统一的数据包装结构。抓取失败、空数据或第三方接�
 ## 许可证
 
 本项目使用 [MIT License](LICENSE)。
+
+
+## 资讯失败与空结果
+
+`MarketNewsService.fetchNews(source, limit)` 区分合法空数组和请求失败：网络、JSON 解析或预期列表缺失会抛出 `MarketDataAccessException`，限流保留 `MarketNewsRateLimitException`。调用方应按来源捕获异常，不能再依赖所有失败都返回空列表。东财 `StockIntelligenceService.getGlobalNews` 对缺失列表抛出 `IOException`。
+
+`refreshHotNewsCache()` 仍逐来源隔离失败并保留最近成功快照，一个来源失败不会阻止其他来源更新。空数组表示本次没有资讯，不证明旧快照仍新鲜。AgentInvest 的运行监控通过宿主调用统计这些结果；核心库不依赖 Spring 或数据库，也不提供跨进程监控汇总。

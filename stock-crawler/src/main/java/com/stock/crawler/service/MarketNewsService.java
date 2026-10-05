@@ -3,6 +3,7 @@ package com.stock.crawler.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.ProviderRateLimitException;
+import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.model.MarketHotBoard;
 import com.stock.crawler.model.MarketHotItem;
 import com.stock.crawler.model.MarketNewsItem;
@@ -102,7 +103,13 @@ public class MarketNewsService {
     private void refreshSource(
             EnumMap<MarketNewsSource, List<MarketNewsItem>> snapshots,
             MarketNewsSource source) {
-        List<MarketNewsItem> fetched = fetchNews(source, MAX_LIMIT);
+        List<MarketNewsItem> fetched;
+        try {
+            fetched = fetchNews(source, MAX_LIMIT);
+        } catch (RuntimeException failure) {
+            log.warn("market_news_refresh_kept_stale source={} errorType={}", source, failure.getClass().getSimpleName());
+            return;
+        }
         if (!fetched.isEmpty()) {
             snapshots.put(source, List.copyOf(fetched));
         } else if (snapshots.containsKey(source)) {
@@ -212,7 +219,7 @@ public class MarketNewsService {
             JsonNode root = objectMapper.readTree(body);
             JsonNode list = root.path("data").path("roll_data");
             if (!list.isArray()) {
-                return new ArrayList<>();
+                throw new IOException("Missing CLS news list");
             }
             List<MarketNewsItem> results = new ArrayList<>();
             for (JsonNode item : list) {
@@ -238,11 +245,9 @@ public class MarketNewsService {
         } catch (ProviderRateLimitException ex) {
             throw new MarketNewsRateLimitException(ex);
         } catch (IOException ex) {
-            log.warn("market_news_fetch_failed source=cls type=io message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException("cls", "news", "News request or parsing failed", ex);
         } catch (RuntimeException ex) {
-            log.warn("market_news_fetch_failed source=cls message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException("cls", "news", "News request or parsing failed", ex);
         }
     }
 
@@ -252,8 +257,7 @@ public class MarketNewsService {
         } catch (ProviderRateLimitException ex) {
             throw new MarketNewsRateLimitException(ex);
         } catch (Exception ex) {
-            log.warn("market_news_fetch_failed source=eastmoney_724 message={}", ex.getMessage());
-            return new ArrayList<>();
+            throw new MarketDataAccessException("eastmoney", "news", "News request or parsing failed", ex);
         }
     }
 
@@ -272,9 +276,7 @@ public class MarketNewsService {
                 list = root.path("result").path("content").path("list");
             }
             if (!list.isArray()) {
-                log.debug("market_news_baidu_no_list body_prefix={}",
-                        body.length() > 300 ? body.substring(0, 300) : body);
-                return new ArrayList<>();
+                throw new IOException("Missing Baidu news list");
             }
             List<MarketNewsItem> results = new ArrayList<>();
             for (JsonNode item : list) {
@@ -299,11 +301,9 @@ public class MarketNewsService {
         } catch (ProviderRateLimitException ex) {
             throw new MarketNewsRateLimitException(ex);
         } catch (IOException ex) {
-            log.warn("market_news_fetch_failed source=baidu type=io message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException("baidu", "news", "News request or parsing failed", ex);
         } catch (RuntimeException ex) {
-            log.warn("market_news_fetch_failed source=baidu message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException("baidu", "news", "News request or parsing failed", ex);
         }
     }
 
