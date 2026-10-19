@@ -47,6 +47,13 @@ public interface MarketDataSource {
     }
 
     /**
+     * 是否支持指定证券的 K 线；编排层在消耗数据源额度前检查。
+     */
+    default boolean supportsKLine(String stockCode, String period) {
+        return supportsKLinePeriod(period);
+    }
+
+    /**
      * 是否直接支持指定 K 线周期。编排层可基于日 K 聚合其他周期。
      */
     default boolean supportsKLinePeriod(String period) {

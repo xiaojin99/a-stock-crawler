@@ -260,6 +260,11 @@ public class TencentDataSource implements MarketDataSource {
     }
 
     @Override
+    public boolean supportsKLine(String stockCode, String period) {
+        return stockCode != null && isIndexCode(stockCode) && supportsKLinePeriod(period);
+    }
+
+    @Override
     public boolean supportsKLinePeriod(String period) {
         return "day".equals(normalizePeriod(period));
     }
