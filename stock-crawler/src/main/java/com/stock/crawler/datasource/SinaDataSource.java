@@ -317,13 +317,14 @@ public class SinaDataSource implements MarketDataSource {
         List<StockQuote> results = new ArrayList<>();
         String[] items = payload.split(";");
         for (String item : items) {
-            String[] fields = item.split(",");
-            if (fields.length < 2) {
+            String[] fields = item.split(",", -1);
+            if (fields.length < 5) {
                 continue;
             }
+            // 新浪建议项依次给出匹配词、类型、裸代码、市场代码和股票名称。
             String code = extractSuggestCode(fields);
-            String name = extractSuggestName(fields, code);
-            if (code.isBlank()) {
+            String name = fields[4].trim();
+            if (code.isEmpty() || name.isEmpty()) {
                 continue;
             }
             results.add(StockQuote.builder()
@@ -353,30 +354,6 @@ public class SinaDataSource implements MarketDataSource {
         }
         if (fields.length > 3) {
             return fields[3] == null ? "" : fields[3].trim().toLowerCase();
-        }
-        return "";
-    }
-
-    private String extractSuggestName(String[] fields, String code) {
-        String normalizedCode = code == null ? "" : code.trim().toLowerCase();
-        String digits = normalizedCode.replaceFirst("^(sh|sz|bj|hk)", "");
-        for (String field : fields) {
-            String value = field == null ? "" : field.trim();
-            if (value.isBlank()) {
-                continue;
-            }
-            String lower = value.toLowerCase();
-            if (lower.equals(normalizedCode) || lower.equals(digits)) {
-                continue;
-            }
-            if (lower.matches("^(sh|sz|bj)\\d{6}$") || lower.matches("^hk\\d+$")
-                    || lower.matches("^\\d{6}\\.(sh|sz)$")) {
-                continue;
-            }
-            if (value.matches("^\\d{5,}$")) {
-                continue;
-            }
-            return value;
         }
         return "";
     }

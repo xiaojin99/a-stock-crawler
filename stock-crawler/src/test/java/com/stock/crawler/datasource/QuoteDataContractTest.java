@@ -16,6 +16,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class QuoteDataContractTest {
 
     @Test
+    void sinaSearchUsesTheInstrumentNameForBothCodeAndNameMatches() {
+        SinaDataSource source = new SinaDataSource((url, headers, policy) ->
+                "var suggestdata_=\"sh600000,11,600000,sh600000,浦发银行,,浦发银行,99;"
+                + "贵州茅台,11,600519,sh600519,贵州茅台,,贵州茅台,99;"
+                + "sh600001,11,600001,sh600001,,99;short,11\";");
+
+        List<StockQuote> quotes = source.searchStock("600000");
+
+        assertEquals(List.of("sh600000", "sh600519"), quotes.stream().map(StockQuote::getCode).toList());
+        assertEquals(List.of("浦发银行", "贵州茅台"), quotes.stream().map(StockQuote::getName).toList());
+    }
+
+    @Test
     @DisplayName("腾讯行情应使用供应商时间且非法可选估值保持为空")
     void tencentQuoteUsesProviderTimeAndKeepsInvalidOptionalValueNull() {
         String[] fields = tencentFields();
