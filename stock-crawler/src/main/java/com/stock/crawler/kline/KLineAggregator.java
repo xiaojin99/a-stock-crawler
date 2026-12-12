@@ -52,7 +52,7 @@ public final class KLineAggregator {
         List<KLineData> sorted = KLineValidator.validateAndCopy(dailyKlines,
                 first == null ? null : first.getCode(), "day");
         if ("day".equals(normalizedPeriod)) {
-            return tail(sorted.stream().map(KLineAggregator::copyDaily).toList(), bars);
+            return tail(sorted, bars);
         }
 
         Map<Object, List<KLineData>> buckets = new LinkedHashMap<>();
@@ -155,23 +155,6 @@ public final class KLineAggregator {
                     .divide(previousClose, 2, RoundingMode.HALF_UP);
             aggregated.get(index).setChangePercent(changePercent);
         }
-    }
-
-    private static KLineData copyDaily(KLineData daily) {
-        return KLineData.builder()
-                .code(daily.getCode())
-                .date(daily.getDate())
-                .open(daily.getOpen())
-                .high(daily.getHigh())
-                .low(daily.getLow())
-                .close(daily.getClose())
-                .volume(daily.getVolume())
-                .amount(daily.getAmount())
-                .changePercent(daily.getChangePercent())
-                .turnoverRate(daily.getTurnoverRate())
-                .adjustment(daily.getAdjustment()).volumeUnit(daily.getVolumeUnit())
-                .period("day")
-                .build();
     }
 
     private static <T> List<T> tail(List<T> values, int limit) {

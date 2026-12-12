@@ -147,7 +147,7 @@ public class StockIntelligenceService {
             log.warn("eastmoney_fund_flow_daily_failed stockCode={} fallback=sina message={}",
                     code, exception.getMessage());
         }
-        return getSinaFundFlowDaily(code, safeLimit);
+        return getSinaFundFlowDaily(StockCodeUtils.normalizeWithMarket(stockCode), safeLimit);
     }
 
     /**
@@ -326,7 +326,7 @@ public class StockIntelligenceService {
 
     private List<FundFlowPoint> getSinaFundFlowDaily(String code, int limit) throws IOException {
         Map<String, String> params = new LinkedHashMap<>();
-        params.put("daima", sinaMarketCode(code));
+        params.put("daima", code);
         params.put("page", "1");
         params.put("num", String.valueOf(limit));
         params.put("sort", "opendate");
@@ -338,10 +338,6 @@ public class StockIntelligenceService {
                         "Referer", "https://money.finance.sina.com.cn/moneyflow/"),
                 CrawlerRequestPolicy.interactive());
         return parseSinaDailyFundFlow(json);
-    }
-
-    private String sinaMarketCode(String code) {
-        return (code.startsWith("6") ? "sh" : "sz") + code;
     }
 
     private String resolveAnnouncementUrl(String adjunctUrl, String announcementId) {
@@ -404,7 +400,7 @@ public class StockIntelligenceService {
         if (code.startsWith("6")) {
             return "gssh0" + code;
         }
-        if (code.startsWith("8") || code.startsWith("4")) {
+        if (code.startsWith("8") || code.startsWith("4") || code.startsWith("920")) {
             return "gsbj0" + code;
         }
         return "gssz0" + code;

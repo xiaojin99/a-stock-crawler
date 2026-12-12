@@ -3,15 +3,16 @@ package com.stock.crawler.datasource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.MarketDataAccessException;
-import com.stock.crawler.model.KLineData;
-import com.stock.crawler.model.PriceAdjustment;
-import com.stock.crawler.model.VolumeUnit;
 import com.stock.crawler.kline.KLineInstruments;
 import com.stock.crawler.kline.KLineValidator;
+import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.PriceAdjustment;
 import com.stock.crawler.model.StockQuote;
+import com.stock.crawler.model.VolumeUnit;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
 import com.stock.crawler.util.ParseUtils;
+import com.stock.crawler.util.StockCodeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,6 +23,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -81,7 +83,7 @@ public class EastMoneyDataSource implements MarketDataSource {
         if (period == null || period.isBlank()) {
             return true;
         }
-        return switch (period.trim().toLowerCase()) {
+        return switch (period.trim().toLowerCase(Locale.ROOT)) {
             case "day", "daily", "d", "week", "weekly", "w", "month", "monthly", "m" -> true;
             default -> false;
         };
@@ -95,16 +97,16 @@ public class EastMoneyDataSource implements MarketDataSource {
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
         try {
-            String secId = convertToSecId(stockCode);
+            String normalized = StockCodeUtils.normalizeWithMarket(stockCode);
             int periodCode = getPeriodCode(period);
-
-            String url = String.format(EASTMONEY_KLINE_URL, secId, periodCode, days);
+            int count = periodCode == PERIOD_DAY ? StockCodeUtils.clamp(days, 1, maxDailyKLineBars()) : days;
+            String url = String.format(Locale.ROOT, EASTMONEY_KLINE_URL, convertToSecId(normalized), periodCode, count);
             String body = httpBodyFetcher.getEastMoney(
                     url,
                     Map.of("Referer", "https://quote.eastmoney.com/"),
                     policy);
             String actualPeriod = periodCode == PERIOD_WEEK ? "week" : periodCode == PERIOD_MONTH ? "month" : "day";
-            return parseKLineData(stockCode, actualPeriod, body);
+            return parseKLineData(normalized, actualPeriod, body);
         } catch (IOException ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "EastMoney K-line request failed", ex);
@@ -116,23 +118,27 @@ public class EastMoneyDataSource implements MarketDataSource {
 
     private List<KLineData> parseKLineData(String stockCode, String period, String body)
             throws IOException {
-        List<KLineData> klineList = new ArrayList<>();
-        body = unwrapJsonBody(body);
-
-        JsonNode root = objectMapper.readTree(body);
+        JsonNode root = objectMapper.readTree(unwrapJsonBody(body));
+        requireExpectedField(root, "rc", "0");
         JsonNode data = root.path("data");
 
         if (data.isMissingNode() || data.isNull()) {
             throw new IOException("EastMoney K-line data or klines is missing");
         }
 
+        // 部分响应只提供 klines。只要来源声明了证券身份，就要在给每行写入请求代码前核对。
+        requireExpectedField(data, "code", stockCode.substring(2));
+        requireExpectedField(data, "market", marketId(stockCode));
         JsonNode klines = data.path("klines");
         if (!klines.isArray()) {
             throw new IOException("EastMoney K-line data or klines is missing");
         }
 
-        DateTimeFormatter formatter = DateTimeFormatter.ISO_LOCAL_DATE;
-
+        boolean mainlandStock = KLineInstruments.isMainlandStock(stockCode);
+        PriceAdjustment adjustment = KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
+                : mainlandStock ? PriceAdjustment.QFQ : PriceAdjustment.UNKNOWN;
+        VolumeUnit volumeUnit = mainlandStock ? VolumeUnit.LOT : VolumeUnit.UNKNOWN;
+        List<KLineData> klineList = new ArrayList<>(klines.size());
         for (JsonNode klineNode : klines) {
             String klineStr = klineNode.asText();
             String[] fields = klineStr.split(",", -1);
@@ -141,7 +147,7 @@ public class EastMoneyDataSource implements MarketDataSource {
 
             KLineData kline = KLineData.builder()
                     .code(stockCode)
-                    .date(LocalDate.parse(fields[0], formatter))
+                    .date(LocalDate.parse(fields[0], DateTimeFormatter.ISO_LOCAL_DATE))
                     .open(ParseUtils.parseRequiredBigDecimal(fields[1]))
                     .close(ParseUtils.parseRequiredBigDecimal(fields[2]))
                     .high(ParseUtils.parseRequiredBigDecimal(fields[3]))
@@ -150,15 +156,20 @@ public class EastMoneyDataSource implements MarketDataSource {
                     .amount(fields.length > 6 ? ParseUtils.parseNullableBigDecimal(fields[6]) : null)
                     .changePercent(fields.length > 8 ? ParseUtils.parseNullableBigDecimal(fields[8]) : null)
                     .turnoverRate(fields.length > 10 ? ParseUtils.parseNullableBigDecimal(fields[10]) : null)
-                    .adjustment(KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
-                            : KLineInstruments.isMainlandStock(stockCode) ? PriceAdjustment.QFQ : PriceAdjustment.UNKNOWN)
-                    .volumeUnit(KLineInstruments.isMainlandStock(stockCode) ? VolumeUnit.LOT : VolumeUnit.UNKNOWN)
+                    .adjustment(adjustment)
+                    .volumeUnit(volumeUnit)
                     .period(period)
                     .build();
 
             klineList.add(kline);
         }
         return KLineValidator.validateAndCopy(klineList, stockCode, period);
+    }
+
+    private static void requireExpectedField(JsonNode node, String field, String expected) {
+        if (node.has(field) && !expected.equals(node.get(field).asText())) {
+            throw new IllegalArgumentException("Unexpected EastMoney response field: " + field);
+        }
     }
 
     private String unwrapJsonBody(String body) {
@@ -174,30 +185,19 @@ public class EastMoneyDataSource implements MarketDataSource {
         return trimmed;
     }
 
-    /**
-     * 转换股票代码为东方财富格式
-     * sh600519 -> 1.600519 / sz000001 -> 0.000001
-     */
-    private String convertToSecId(String stockCode) {
-        if (stockCode.startsWith("sh")) {
-            return "1." + stockCode.substring(2);
-        } else if (stockCode.startsWith("sz")) {
-            return "0." + stockCode.substring(2);
-        } else if (stockCode.startsWith("hk")) {
-            return "116." + stockCode.substring(2);
-        }
-        if (stockCode.startsWith("6")) {
-            return "1." + stockCode;
-        } else {
-            return "0." + stockCode;
-        }
+    private static String marketId(String normalized) {
+        return normalized.startsWith("sh") ? "1" : "0";
+    }
+
+    private static String convertToSecId(String normalized) {
+        return marketId(normalized) + "." + normalized.substring(2);
     }
 
     private int getPeriodCode(String period) {
         if (period == null || period.isBlank()) {
             return PERIOD_DAY;
         }
-        return switch (period.trim().toLowerCase(java.util.Locale.ROOT)) {
+        return switch (period.trim().toLowerCase(Locale.ROOT)) {
             case "day", "daily" -> PERIOD_DAY;
             case "week", "weekly", "w" -> PERIOD_WEEK;
             case "month", "monthly", "m" -> PERIOD_MONTH;
@@ -213,7 +213,9 @@ public class EastMoneyDataSource implements MarketDataSource {
             return;
         }
         try {
-            String secId = convertToSecId(quote.getCode());
+            String code = quote.getCode().trim().toLowerCase(Locale.ROOT);
+            String secId = code.matches("hk[0-9]+") ? "116." + code.substring(2)
+                    : convertToSecId(StockCodeUtils.normalizeWithMarket(code));
             String url = String.format(EASTMONEY_QUOTE_URL, secId);
             String body = httpBodyFetcher.getEastMoney(
                     url,

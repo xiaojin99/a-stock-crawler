@@ -50,6 +50,8 @@ class KLineValidatorTest {
     void rejectsDuplicateDateWrongInstrumentAndWrongPeriod() {
         KLineData row = bar("2026-01-02");
         assertThrows(IllegalArgumentException.class, () -> validate(List.of(row, bar("2026-01-02"))));
+        assertThrows(IllegalArgumentException.class, () ->
+                validate(List.of(row, bar("2026-01-05"), bar("2026-01-02"))));
         row.setCode("sh000001");
         assertThrows(IllegalArgumentException.class, () -> validate(List.of(row)));
         row.setCode("sz300750"); row.setPeriod("week");

@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>K线数据 - 股票数据爬虫</title>
+    <link rel="icon" th:href="@{/market.svg}" type="image/svg+xml">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
         .navbar-brand { font-weight: bold; }
@@ -67,7 +68,7 @@
                         </select>
                     </div>
                     <div class="col-md-2">
-                        <label class="form-label small text-muted">天数</label>
+                        <label class="form-label small text-muted">条数</label>
                         <select class="form-select" name="days">
                             <option value="30" th:selected="${days == 30}">近 30 条</option>
                             <option value="60" th:selected="${days == 60}">近 60 条</option>
@@ -79,7 +80,7 @@
                         <button type="submit" class="btn btn-primary w-100">查询</button>
                     </div>
                     <div class="col-12">
-                        <small class="text-muted">数据来源：百度股市通 / 新浪优先，东方财富限流兜底 | 支持格式：600519 / sh600519 / 000001 / sz000001</small>
+                        <small class="text-muted">个股优先使用百度，指数优先使用腾讯。数据源未注明单位时，成交量保留原值。</small>
                     </div>
                 </form>
             </div>
@@ -90,7 +91,7 @@
 
         <!-- K线数据表 -->
         <div th:if="${klines != null}" class="card">
-            <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
+            <div class="card-header bg-success text-white d-flex flex-wrap gap-2 justify-content-between align-items-center">
                 <div>
                     <strong th:text="${code}">代码</strong>
                     <span class="ms-2 badge bg-light text-dark" th:text="${period == 'week' ? '周K' : (period == 'month' ? '月K' : '日K')}">日K</span>
@@ -105,7 +106,7 @@
             <div class="card-body p-0">
                 <div th:if="${klines != null and !klines.isEmpty()}">
                     <div class="table-responsive">
-                        <table class="table table-hover table-sm mb-0">
+                        <table class="table table-hover table-sm mb-0 text-nowrap">
                             <thead class="table-light">
                                 <tr>
                                     <th>日期</th>
@@ -114,7 +115,8 @@
                                     <th>最低</th>
                                     <th>收盘</th>
                                     <th>涨跌幅</th>
-                                    <th>成交量（手）</th>
+                                    <th th:with="unit=${klines[0].volumeUnit.name()}"
+                                        th:text="${unit == 'LOT' ? '成交量（手）' : (unit == 'SHARE' ? '成交量（股）' : '成交量')}">成交量</th>
                                     <th>成交额（元）</th>
                                     <th>换手率</th>
                                 </tr>

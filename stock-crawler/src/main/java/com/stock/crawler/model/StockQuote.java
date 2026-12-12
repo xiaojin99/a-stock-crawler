@@ -41,6 +41,19 @@ public class StockQuote implements Serializable {
         return new Builder();
     }
 
+    /** 返回独立的报价快照。各字段均为不可变值，只有报价对象自身可变。 */
+    public StockQuote copy() {
+        return builder()
+                .code(code).name(name).price(price).preClose(preClose)
+                .open(open).high(high).low(low).volume(volume).amount(amount)
+                .change(change).changePercent(changePercent).turnoverRate(turnoverRate)
+                .pe(pe).pb(pb).marketCap(marketCap)
+                .bid1Price(bid1Price).bid1Volume(bid1Volume)
+                .ask1Price(ask1Price).ask1Volume(ask1Volume)
+                .time(time).source(source).stale(stale)
+                .build();
+    }
+
     public String getCode() { return code; }
     public void setCode(String code) { this.code = code; }
     public String getName() { return name; }

@@ -2,6 +2,8 @@ package com.stock.crawler.service;
 
 import com.stock.crawler.model.AnnouncementItem;
 import com.stock.crawler.model.FundFlowPoint;
+import com.stock.crawler.util.CrawlerRequestPolicy;
+import com.stock.crawler.util.HttpUtils;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -10,9 +12,37 @@ import java.math.BigDecimal;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mockStatic;
 
 @DisplayName("个股分析素材服务测试")
 class StockIntelligenceServiceTest {
+
+    @Test
+    void beijingCodeKeepsItsMarketInFundFlowAndAnnouncementFallbacks() throws Exception {
+        try (var http = mockStatic(HttpUtils.class)) {
+            var service = new StockIntelligenceService();
+            var interactive = CrawlerRequestPolicy.interactive();
+            var background = CrawlerRequestPolicy.backgroundNews();
+            http.when(() -> HttpUtils.getEastMoney(contains("secid=0.920662"), anyMap(), eq(interactive)))
+                    .thenReturn("{\"data\":{\"klines\":[]}}");
+            http.when(() -> HttpUtils.get(contains("daima=bj920662&"), anyMap(), eq(interactive)))
+                    .thenReturn("[{\"opendate\":\"2026-12-11\"}]");
+            assertEquals(1, service.getFundFlowDaily("920662", 1).size());
+
+            http.when(() -> HttpUtils.get(anyString(), anyMap(), eq(background)))
+                    .thenReturn("{\"stockList\":[]}");
+            http.when(() -> HttpUtils.postForm(anyString(),
+                    argThat(form -> "920662,gsbj0920662".equals(form.get("stock"))), anyMap(), eq(background)))
+                    .thenReturn("{\"announcements\":[]}");
+            assertTrue(service.getAnnouncements("920662.BJ", 1).isEmpty());
+        }
+    }
 
     @Test
     @DisplayName("股票代码归一化应支持前缀和后缀格式")

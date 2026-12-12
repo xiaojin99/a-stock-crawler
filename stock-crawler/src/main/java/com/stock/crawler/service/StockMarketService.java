@@ -77,7 +77,7 @@ public class StockMarketService {
     }
 
     /**
-     * 批量获取实时行情
+     * 按输入顺序返回有报价的证券。重复代码只向上游查询一次，每个返回项均为独立快照。
      */
     public List<StockQuote> getRealTimeQuotes(List<String> stockCodes) {
         if (stockCodes == null || stockCodes.isEmpty()) {
@@ -86,36 +86,34 @@ public class StockMarketService {
         List<String> normalizedCodes = stockCodes.stream()
                 .filter(Objects::nonNull)
                 .map(this::normalizeStockCode)
-                .filter(code -> !code.isBlank())
                 .toList();
+        return loadQuotes(normalizedCodes);
+    }
 
+    private List<StockQuote> loadQuotes(List<String> normalizedCodes) {
+        checkQuoteInterrupted();
         Map<String, StockQuote> quoteByCode = new LinkedHashMap<>();
-        List<String> cacheMissCodes = new ArrayList<>();
-
-        for (String code : normalizedCodes) {
+        Set<String> cacheMissCodes = new LinkedHashSet<>(normalizedCodes);
+        cacheMissCodes.removeIf(code -> {
             CacheEntry<StockQuote> entry = quoteCache.get(code);
-            if (entry != null && !entry.isExpired()) {
-                quoteByCode.put(code, entry.value);
-            } else {
-                cacheMissCodes.add(code);
+            if (entry == null || entry.isExpired()) {
+                return false;
             }
-        }
+            quoteByCode.put(code, entry.value);
+            return true;
+        });
 
         if (!cacheMissCodes.isEmpty()) {
-            for (StockQuote quote : fetchQuotesFromDataSources(cacheMissCodes)) {
-                String normalizedQuoteCode = normalizeStockCode(quote.getCode());
-                if (!normalizedQuoteCode.isBlank()) {
-                    quote.setCode(normalizedQuoteCode);
-                    quoteByCode.put(normalizedQuoteCode, quote);
-                    quoteCache.put(normalizedQuoteCode, new CacheEntry<>(quote, QUOTE_CACHE_TTL_MS));
-                }
-            }
+            Map<String, StockQuote> fetched = fetchQuotesFromDataSources(cacheMissCodes);
+            checkQuoteInterrupted();
+            fetched.forEach((code, quote) -> quoteCache.put(code, new CacheEntry<>(quote, QUOTE_CACHE_TTL_MS)));
+            quoteByCode.putAll(fetched);
         }
-        List<StockQuote> results = new ArrayList<>();
+        List<StockQuote> results = new ArrayList<>(normalizedCodes.size());
         for (String code : normalizedCodes) {
             StockQuote quote = quoteByCode.get(code);
             if (quote != null) {
-                results.add(quote);
+                results.add(quote.copy());
             }
         }
         return results;
@@ -125,8 +123,7 @@ public class StockMarketService {
      * 获取单只股票实时行情
      */
     public StockQuote getQuote(String stockCode) {
-        String normalizedCode = normalizeStockCode(stockCode);
-        List<StockQuote> quotes = getRealTimeQuotes(List.of(normalizedCode));
+        List<StockQuote> quotes = loadQuotes(List.of(normalizeStockCode(stockCode)));
         return quotes.isEmpty() ? null : quotes.get(0);
     }
 
@@ -150,6 +147,9 @@ public class StockMarketService {
                 ? policy.withDeadline(RequestDeadline.after(policy.callDeadline())) : policy;
         checkKLineBudget(boundedPolicy.deadline());
         String normalizedCode = normalizeStockCode(stockCode);
+        if (days <= 0) {
+            return new ArrayList<>();
+        }
         String normalizedPeriod = normalizePeriod(period);
         String cacheKey = normalizedCode + ":" + normalizedPeriod + ":" + days;
 
@@ -175,7 +175,7 @@ public class StockMarketService {
      * 获取技术指标
      */
     public TechnicalIndicators getTechnicalIndicators(String stockCode, int days) {
-        List<KLineData> klineData = getKLineData(normalizeStockCode(stockCode), "day", days);
+        List<KLineData> klineData = getKLineData(stockCode, "day", days);
         if (klineData.isEmpty()) {
             return null;
         }
@@ -203,37 +203,58 @@ public class StockMarketService {
         return new ArrayList<>();
     }
 
-    private List<StockQuote> fetchQuotesFromDataSources(List<String> stockCodes) {
-        Set<String> unresolvedCodes = new LinkedHashSet<>(stockCodes);
-        List<StockQuote> results = new ArrayList<>();
+    private Map<String, StockQuote> fetchQuotesFromDataSources(Set<String> unresolvedCodes) {
+        Map<String, StockQuote> results = new LinkedHashMap<>();
         for (MarketDataSource dataSource : dataSources) {
             if (unresolvedCodes.isEmpty()) {
                 break;
             }
-            if (!dataSource.isAvailable()) {
+            checkQuoteInterrupted();
+            if (!dataSource.isAvailable() || !dataSource.supportsRealTimeQuotes()) {
                 continue;
             }
-            if (!dataSource.supportsRealTimeQuotes()) {
-                continue;
-            }
+            List<StockQuote> quotes;
             try {
-                List<String> requestCodes = new ArrayList<>(unresolvedCodes);
-                List<StockQuote> quotes = dataSource.getRealTimeQuotes(requestCodes);
-                for (StockQuote quote : quotes) {
-                    if (quote == null || quote.getCode() == null) {
-                        continue;
-                    }
-                    String normalizedQuoteCode = normalizeStockCode(quote.getCode());
-                    if (unresolvedCodes.remove(normalizedQuoteCode)) {
-                        results.add(quote);
-                    }
-                }
+                quotes = dataSource.getRealTimeQuotes(new ArrayList<>(unresolvedCodes));
             } catch (RuntimeException ex) {
+                if (Thread.currentThread().isInterrupted() || isInterruptedFailure(ex)) {
+                    throw ex;
+                }
                 log.warn("market_data_source_quote_failed source={} stockCodes={} message={}",
                         dataSource.getName(), unresolvedCodes, ex.getMessage(), ex);
+                continue;
+            }
+            checkQuoteInterrupted();
+            if (quotes == null) {
+                continue;
+            }
+            for (StockQuote quote : quotes) {
+                if (quote == null || quote.getCode() == null || quote.getPrice() == null
+                        || quote.getPrice().signum() <= 0) {
+                    continue;
+                }
+                String code;
+                try {
+                    code = normalizeStockCode(quote.getCode());
+                } catch (IllegalArgumentException invalidCode) {
+                    // 单条错误不影响同批其他证券，未命中项留给备用源。
+                    continue;
+                }
+                if (unresolvedCodes.remove(code)) {
+                    StockQuote snapshot = quote.copy();
+                    snapshot.setCode(code);
+                    results.put(code, snapshot);
+                }
             }
         }
         return results;
+    }
+
+    private static void checkQuoteInterrupted() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new MarketDataAccessException("StockMarketService", "quote", "Quote operation cancelled",
+                    new InterruptedIOException("Crawler request interrupted"));
+        }
     }
 
     private List<KLineData> fetchKLineFromDataSource(String stockCode, String period, int days,
@@ -244,7 +265,7 @@ public class StockMarketService {
             if (!dataSource.isAvailable()) {
                 continue;
             }
-            if (!dataSource.supportsKLinePeriod("day")) {
+            if (!dataSource.supportsKLine(stockCode, "day")) {
                 continue;
             }
             try {

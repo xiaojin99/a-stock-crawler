@@ -14,6 +14,9 @@ class StockCodeUtilsTest {
         assertEquals("sh600519", StockCodeUtils.normalizeWithMarket("600519.SH"));
         assertEquals("sz000001", StockCodeUtils.normalizeWithMarket("000001.sz"));
         assertEquals("bj430047", StockCodeUtils.normalizeWithMarket("430047"));
+        assertEquals("bj920662", StockCodeUtils.normalizeWithMarket("920662"));
+        assertEquals("bj920662", StockCodeUtils.normalizeWithMarket("920662.BJ"));
+        assertThrows(IllegalArgumentException.class, () -> StockCodeUtils.normalizeWithMarket("900001"));
     }
 
     @Test

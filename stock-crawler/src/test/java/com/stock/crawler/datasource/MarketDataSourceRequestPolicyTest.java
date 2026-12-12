@@ -28,13 +28,13 @@ class MarketDataSourceRequestPolicyTest {
     @Test
     void sinaQuote_usesInteractiveSingleAttemptPolicy() throws Exception {
         SinaDataSource.HttpBodyFetcher fetcher = mock(SinaDataSource.HttpBodyFetcher.class);
-        when(fetcher.get(anyString(), eq(Map.of("Referer", "http://finance.sina.com.cn")),
+        when(fetcher.get(anyString(), eq(Map.of("Referer", "https://finance.sina.com.cn")),
                 eq(CrawlerRequestPolicy.interactive()))).thenReturn("");
         SinaDataSource source = new SinaDataSource(fetcher);
 
         assertTrue(source.getRealTimeQuotes(List.of("sh600519")).isEmpty());
 
-        verify(fetcher).get(anyString(), eq(Map.of("Referer", "http://finance.sina.com.cn")),
+        verify(fetcher).get(anyString(), eq(Map.of("Referer", "https://finance.sina.com.cn")),
                 eq(CrawlerRequestPolicy.interactive()));
     }
 

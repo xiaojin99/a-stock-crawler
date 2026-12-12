@@ -3,21 +3,22 @@ package com.stock.crawler.datasource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.exception.MarketDataAccessException;
-import com.stock.crawler.model.KLineData;
+import com.stock.crawler.kline.KLineInstruments;
 import com.stock.crawler.kline.KLineValidator;
+import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.StockQuote;
-import com.stock.crawler.util.ParseUtils;
-import com.stock.crawler.util.HttpUtils;
 import com.stock.crawler.util.CrawlerRequestPolicy;
-import java.util.Map;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.stock.crawler.util.HttpUtils;
+import com.stock.crawler.util.ParseUtils;
+import com.stock.crawler.util.StockCodeUtils;
 
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * 百度股市通 K 线数据源。
@@ -26,8 +27,6 @@ import java.util.List;
  * 还没有均线字段，这里先作为低风险 K 线源接入。</p>
  */
 public class BaiduKLineDataSource implements MarketDataSource {
-
-    private static final Logger log = LoggerFactory.getLogger(BaiduKLineDataSource.class);
 
     private static final String BAIDU_KLINE_URL =
             "https://finance.pae.baidu.com/selfselect/getstockquotation"
@@ -66,12 +65,16 @@ public class BaiduKLineDataSource implements MarketDataSource {
 
     @Override
     public boolean supportsKLine(String stockCode, String period) {
-        return stockCode != null && !isIndexCode(stockCode) && supportsKLinePeriod(period);
+        return supportsKLinePeriod(period) && StockCodeUtils.isValidAStockCode(stockCode)
+                && !KLineInstruments.isIndex(stockCode);
     }
 
     @Override
     public boolean supportsKLinePeriod(String period) {
-        return supportsPeriod(period);
+        return period == null || period.isBlank() || switch (period.trim().toLowerCase(Locale.ROOT)) {
+            case "day", "daily", "d" -> true;
+            default -> false;
+        };
     }
 
     @Override
@@ -81,20 +84,17 @@ public class BaiduKLineDataSource implements MarketDataSource {
 
     @Override
     public List<KLineData> getKLineData(String stockCode, String period, int days, CrawlerRequestPolicy policy) {
-        if (!supportsPeriod(period)) {
-            return new ArrayList<>();
-        }
-        if (isIndexCode(stockCode)) {
+        if (days <= 0 || !supportsKLine(stockCode, period)) {
             return new ArrayList<>();
         }
         try {
-            String code = stripCodePrefix(stockCode);
-            String url = String.format(BAIDU_KLINE_URL, false, true, code);
+            String normalized = StockCodeUtils.normalizeWithMarket(stockCode);
+            String url = String.format(BAIDU_KLINE_URL, false, true, normalized.substring(2));
             String body = httpBodyFetcher.get(url, Map.of(
                     "Accept", "application/vnd.finance-web.v1+json",
                     "Origin", "https://gushitong.baidu.com",
                     "Referer", "https://gushitong.baidu.com/"), policy);
-            return parseKLineData(stockCode, normalizePeriod(period), days, body);
+            return parseKLineData(normalized, "day", Math.min(days, maxDailyKLineBars()), body);
         } catch (IOException ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "Baidu K-line request failed", ex);
@@ -102,21 +102,6 @@ public class BaiduKLineDataSource implements MarketDataSource {
             throw new MarketDataAccessException(
                     getName(), "kline", "Baidu K-line response parsing failed", ex);
         }
-    }
-
-    private boolean supportsPeriod(String period) {
-        String normalized = normalizePeriod(period);
-        return "day".equals(normalized);
-    }
-
-    private String normalizePeriod(String period) {
-        if (period == null || period.isBlank()) {
-            return "day";
-        }
-        return switch (period.trim().toLowerCase()) {
-            case "day", "daily", "d" -> "day";
-            default -> period.trim().toLowerCase();
-        };
     }
 
     private List<KLineData> parseKLineData(String stockCode, String period, int days, String body)
@@ -132,10 +117,9 @@ public class BaiduKLineDataSource implements MarketDataSource {
         if (marketDataNode.asText().isBlank()) return new ArrayList<>();
 
         String[] rows = marketDataNode.asText().split(";");
-        List<KLineData> klineList = new ArrayList<>();
-        for (int i = 0; i < rows.length; i++) {
-            String row = rows[i];
-            if (row == null || row.isBlank()) {
+        List<KLineData> klineList = new ArrayList<>(rows.length);
+        for (String row : rows) {
+            if (row.isBlank()) {
                 continue;
             }
             String[] fields = row.split(",", -1);
@@ -156,30 +140,6 @@ public class BaiduKLineDataSource implements MarketDataSource {
         }
         List<KLineData> validated = KLineValidator.validateAndCopy(klineList, stockCode, period);
         return new ArrayList<>(validated.subList(Math.max(0, validated.size() - Math.max(0, days)), validated.size()));
-    }
-
-    private String stripCodePrefix(String stockCode) {
-        if (stockCode == null) {
-            return "";
-        }
-        String code = stockCode.trim().toLowerCase();
-        if (code.matches("^(sh|sz|bj)\\d{6}$")) {
-            return code.substring(2);
-        }
-        if (code.matches("^\\d{6}\\.(sh|sz|bj)$")) {
-            return code.substring(0, 6);
-        }
-        return code;
-    }
-
-    private boolean isIndexCode(String stockCode) {
-        if (stockCode == null) {
-            return false;
-        }
-        String code = stockCode.trim().toLowerCase();
-        return code.matches("^sh000\\d{3}$")
-                || code.matches("^sz399\\d{3}$")
-                || code.matches("^(000\\d{3}|399\\d{3})\\.(sh|sz)$");
     }
 
     @Override

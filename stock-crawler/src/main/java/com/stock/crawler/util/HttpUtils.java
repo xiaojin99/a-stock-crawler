@@ -235,56 +235,54 @@ public final class HttpUtils {
             Request request,
             String url,
             CrawlerRequestPolicy policy) throws IOException {
-        String provider = providerKey(url);
-        CircuitPermit permit = acquireCircuitPermit(provider);
+        CircuitState permit = acquireCircuitPermit(providerKey(url));
+        CircuitOutcome outcome = CircuitOutcome.CANCELLED;
         try {
-            byte[] body = executeBytesWithRetries(request, url, policy);
-            recordCircuitSuccess(provider);
+            byte[] body = executeBytesWithRetries(request, url, policy, permit);
+            outcome = CircuitOutcome.SUCCESS;
             return body;
         } catch (ProviderRateLimitException | NonRetryableHttpException exception) {
-            recordCircuitSuccess(provider);
+            outcome = CircuitOutcome.SUCCESS;
             throw exception;
         } catch (ProviderCallFailureException exception) {
-            recordCircuitFailure(provider, permit);
+            outcome = CircuitOutcome.FAILURE;
             throw exception;
-        } catch (IOException exception) {
-            releaseHalfOpenPermit(provider, permit);
-            throw exception;
-        } catch (RuntimeException exception) {
-            releaseHalfOpenPermit(provider, permit);
-            throw exception;
+        } finally {
+            permit.finish(outcome);
         }
     }
 
     private static byte[] executeBytesWithRetries(
             Request request,
             String url,
-            CrawlerRequestPolicy policy) throws IOException {
+            CrawlerRequestPolicy policy,
+            CircuitState permit) throws IOException {
         RequestDeadline deadline = policy.deadline() == null
                 ? RequestDeadline.after(policy.callDeadline()) : policy.deadline().limit(policy.callDeadline());
         long deadlineNanos = deadline.expiresAtNanos();
         ProviderCallFailureException lastException = null;
-        boolean eastMoneyRequest = isEastMoneyUrl(url);
+        boolean eastMoneyRequest = "eastmoney".equals(permit.provider);
 
         for (int attempt = 1; attempt <= policy.maxAttempts(); attempt++) {
             deadline.remainingNanos();
-            checkCooldown(url);
+            permit.checkActive();
             throttle(url, eastMoneyRequest, deadlineNanos);
-            // Cooldown may have changed while this caller was queued behind another request.
-            checkCooldown(url);
+            // Another caller may have opened the circuit or started a cooldown while we waited.
+            permit.checkActive();
             Duration remaining = remaining(deadlineNanos, url);
             try {
-                HttpReply response = executeAttempt(clientFor(policy, remaining, deadline).newCall(request), deadline);
+                Call call = clientFor(policy, remaining, deadline, permit).newCall(request);
+                HttpReply response = executeAttempt(call, deadline);
                 int status = response.status();
                 if (status == 429) {
                     Duration cooldown = retryAfter(response.retryAfter());
-                    startCooldown(url, cooldown);
-                    throw new ProviderRateLimitException(providerKey(url), cooldown);
+                    startCooldown(permit.provider, cooldown);
+                    throw new ProviderRateLimitException(permit.provider, cooldown);
                 }
                 if (status == 403 && isRiskControlResponse(response.body())) {
-                    startCooldown(url, RISK_CONTROL_COOLDOWN);
+                    startCooldown(permit.provider, RISK_CONTROL_COOLDOWN);
                     throw new ProviderRateLimitException(
-                            providerKey(url), RISK_CONTROL_COOLDOWN);
+                            permit.provider, RISK_CONTROL_COOLDOWN);
                 }
                 if (status >= 400 && status < 500) {
                     throw new NonRetryableHttpException("HTTP " + status + " from: " + url);
@@ -306,7 +304,7 @@ public final class HttpUtils {
                     }
                     return response.body();
                 }
-            } catch (ProviderRateLimitException | NonRetryableHttpException exception) {
+            } catch (ProviderCircuitOpenException | ProviderRateLimitException | NonRetryableHttpException exception) {
                 throw exception;
             } catch (IOException exception) {
                 // Cancellation is a caller outcome, not a provider failure or a reason to retry.
@@ -385,17 +383,25 @@ public final class HttpUtils {
 
     private static OkHttpClient clientFor(
             CrawlerRequestPolicy policy,
-            Duration remaining, RequestDeadline deadline) {
+            Duration remaining, RequestDeadline deadline, CircuitState permit) {
         Duration connectTimeout = min(policy.connectTimeout(), remaining);
         Duration readTimeout = min(policy.readTimeout(), remaining);
         AtomicInteger networkAttempts = new AtomicInteger();
         return CLIENT.newBuilder()
                 .addNetworkInterceptor(chain -> {
                     deadline.remainingNanos();
+                    permit.checkActive();
                     if (networkAttempts.incrementAndGet() > 1) {
                         throw new NonRetryableHttpException("Automatic HTTP follow-up exceeds attempt budget");
                     }
-                    return chain.proceed(chain.request());
+                    Response response = chain.proceed(chain.request());
+                    // OkHttp retries 503 + Retry-After: 0 even with retryOnConnectionFailure(false).
+                    // Let the outer policy handle 503 so every retry is throttled and budgeted.
+                    String retryAfter = response.header("Retry-After");
+                    if (response.code() == 503 && retryAfter != null && retryAfter.matches("0+")) {
+                        return response.newBuilder().removeHeader("Retry-After").build();
+                    }
+                    return response;
                 })
                 .connectTimeout(connectTimeout)
                 .readTimeout(readTimeout)
@@ -453,8 +459,7 @@ public final class HttpUtils {
         RateLimiter.acquire("eastmoney.com", TimeUnit.MILLISECONDS.toNanos(intervalMs), deadlineNanos);
     }
 
-    private static void checkCooldown(String url) throws IOException {
-        String provider = providerKey(url);
+    private static void checkCooldown(String provider) throws ProviderRateLimitException {
         Long cooldownUntil = COOLDOWN_UNTIL_MS.get(provider);
         if (cooldownUntil == null) {
             return;
@@ -467,9 +472,9 @@ public final class HttpUtils {
         throw new ProviderRateLimitException(provider, Duration.ofMillis(remainingMs));
     }
 
-    private static void startCooldown(String url, Duration cooldown) {
+    private static void startCooldown(String provider, Duration cooldown) {
         long until = currentTimeMs.getAsLong() + Math.max(0L, cooldown.toMillis());
-        COOLDOWN_UNTIL_MS.merge(providerKey(url), until, Math::max);
+        COOLDOWN_UNTIL_MS.merge(provider, until, Math::max);
     }
 
     private static Duration retryAfter(String value) {
@@ -511,86 +516,66 @@ public final class HttpUtils {
         }
     }
 
-    private static boolean isEastMoneyUrl(String url) {
-        return "eastmoney".equals(providerKey(url));
-    }
-
-    private static CircuitPermit acquireCircuitPermit(String provider)
+    private static CircuitState acquireCircuitPermit(String provider)
             throws ProviderCircuitOpenException {
-        CircuitState state = CIRCUIT_STATES.computeIfAbsent(provider, ignored -> new CircuitState());
-        synchronized (state) {
-            long now = currentTimeMs.getAsLong();
-            if (state.openUntilMs > now) {
-                throw new ProviderCircuitOpenException(
-                        provider, Duration.ofMillis(state.openUntilMs - now));
-            }
-            if (state.openUntilMs > 0L) {
-                if (state.halfOpenProbeInFlight) {
+        while (true) {
+            CircuitState state = CIRCUIT_STATES.computeIfAbsent(provider, key -> new CircuitState(key, 0L));
+            synchronized (state) {
+                if (CIRCUIT_STATES.get(provider) != state) continue;
+                long now = currentTimeMs.getAsLong();
+                if (state.openUntilMs > now) {
+                    throw new ProviderCircuitOpenException(
+                            provider, Duration.ofMillis(state.openUntilMs - now));
+                }
+                if (state.openUntilMs > 0L && state.inFlight > 0) {
                     throw new ProviderCircuitOpenException(provider, Duration.ofSeconds(1));
                 }
-                state.halfOpenProbeInFlight = true;
-                return CircuitPermit.HALF_OPEN;
+                state.inFlight++;
+                return state;
             }
-            return CircuitPermit.CLOSED;
         }
     }
 
-    private static void recordCircuitSuccess(String provider) {
-        CircuitState state = CIRCUIT_STATES.get(provider);
-        if (state == null) {
-            return;
-        }
-        synchronized (state) {
-            state.consecutiveFailures = 0;
-            state.openUntilMs = 0L;
-            state.halfOpenProbeInFlight = false;
-        }
-        CIRCUIT_STATES.remove(provider, state);
-    }
+    private enum CircuitOutcome { SUCCESS, FAILURE, CANCELLED }
 
-    private static void recordCircuitFailure(String provider, CircuitPermit permit) {
-        CircuitState state = CIRCUIT_STATES.computeIfAbsent(provider, ignored -> new CircuitState());
-        synchronized (state) {
-            if (permit == CircuitPermit.HALF_OPEN) {
-                openCircuit(provider, state);
+    /** Opening a circuit replaces its state, invalidating both queued permits and late results. */
+    private static final class CircuitState {
+        private final String provider;
+        private final long openUntilMs;
+        private int inFlight;
+        private int consecutiveFailures;
+
+        private CircuitState(String provider, long openUntilMs) {
+            this.provider = provider;
+            this.openUntilMs = openUntilMs;
+            this.consecutiveFailures = openUntilMs > 0 ? CIRCUIT_FAILURE_THRESHOLD : 0;
+        }
+
+        private void checkActive() throws ProviderCircuitOpenException, ProviderRateLimitException {
+            CircuitState current = CIRCUIT_STATES.get(provider);
+            if (current != this) {
+                long until = current == null ? 0L : current.openUntilMs;
+                throw new ProviderCircuitOpenException(provider,
+                        Duration.ofMillis(Math.max(0L, until - currentTimeMs.getAsLong())));
+            }
+            checkCooldown(provider);
+        }
+
+        private synchronized void finish(CircuitOutcome outcome) {
+            inFlight--;
+            if (CIRCUIT_STATES.get(provider) != this) return;
+            if (outcome == CircuitOutcome.SUCCESS) {
+                consecutiveFailures = 0;
+            } else if (outcome == CircuitOutcome.FAILURE && ++consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+                long until = currentTimeMs.getAsLong() + CIRCUIT_OPEN_DURATION.toMillis();
+                CIRCUIT_STATES.put(provider, new CircuitState(provider, until));
+                log.warn("crawler_http_circuit_open provider={} duration={}", provider, CIRCUIT_OPEN_DURATION);
                 return;
             }
-            state.consecutiveFailures++;
-            if (state.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
-                openCircuit(provider, state);
+            if (inFlight == 0 && consecutiveFailures == 0) {
+                CIRCUIT_STATES.remove(provider, this);
             }
         }
-    }
-
-    private static void releaseHalfOpenPermit(String provider, CircuitPermit permit) {
-        if (permit != CircuitPermit.HALF_OPEN) {
-            return;
-        }
-        CircuitState state = CIRCUIT_STATES.get(provider);
-        if (state != null) {
-            synchronized (state) {
-                state.halfOpenProbeInFlight = false;
-            }
-        }
-    }
-
-    private static void openCircuit(String provider, CircuitState state) {
-        state.consecutiveFailures = CIRCUIT_FAILURE_THRESHOLD;
-        state.openUntilMs = currentTimeMs.getAsLong() + CIRCUIT_OPEN_DURATION.toMillis();
-        state.halfOpenProbeInFlight = false;
-        log.warn("crawler_http_circuit_open provider={} duration={}",
-                provider, CIRCUIT_OPEN_DURATION);
-    }
-
-    private enum CircuitPermit {
-        CLOSED,
-        HALF_OPEN
-    }
-
-    private static final class CircuitState {
-        private int consecutiveFailures;
-        private long openUntilMs;
-        private boolean halfOpenProbeInFlight;
     }
 
     private static final class NonRetryableHttpException extends IOException {

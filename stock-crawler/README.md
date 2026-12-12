@@ -221,7 +221,18 @@ System.out.println(quote.getChangePercent());  // 涨跌幅
 marketService.getQuote("600519");       // 纯数字
 marketService.getQuote("sh600519");     // 带市场前缀
 marketService.getQuote("600519.SH");    // 后缀格式
+marketService.getQuote("920662");       // 北交所，等同于 bj920662
+
+// 000001 默认指深市个股，查询上证指数时要写明市场。
+List<StockQuote> batch = marketService.getRealTimeQuotes(
+        List.of("000001", "000001.SH", "000001.SZ"));
 ```
+
+`StockMarketService` 按市场和代码去重，只把缺失项发给备用源，按输入顺序返回有报价的证券。上例中若两只证券均命中，会依次返回 `sz000001`、`sh000001`、`sz000001`。每项都是独立快照，调用方修改价格或 `stale` 不影响其他结果和 5 秒缓存。某只证券在所有来源都缺失时，批量结果会跳过它，单只查询返回 `null`。
+
+实时报价的成交额和总市值以元计，成交量和买卖一档数量以股计。腾讯的科创板累计成交量已按股返回，其他 A 股成交量和一档挂单量由手换算为股，精度受上游取整影响。腾讯总市值取字段 45，缺失时留空。演示页为便于阅读，将总市值换算为亿元。
+
+直接调用腾讯或新浪的 `getRealTimeQuotes` 时，网络失败、限流或整份非空响应格式错误会抛出 `MarketDataAccessException`，可沿异常链查找限流原因。空白响应或合法的无匹配结果返回空列表。单行必填字段损坏时跳过该行，其他报价仍可用。调用线程被中断后，聚合服务停止回退并保留中断标记。
 
 ### 2. K线数据
 
@@ -243,6 +254,8 @@ for (KLineData k : klines) {
         k.getChangePercent(), k.getTurnoverRate());
 }
 ```
+
+聚合服务先用 `supportsKLine(stockCode, "day")` 检查证券与周期。指数优先走腾讯，个股优先走百度，新浪和东财提供后备数据。周线、月线和年线使用同一来源的日线聚合。K 线的成交量单位由 `KLineData.getVolumeUnit()` 声明，`LOT` 表示手，`SHARE` 表示股，`UNKNOWN` 时应保留原值，不做换算。
 
 K 线默认入口为整轮主备切换设置 **10 秒共享预算**，每个来源使用 `interactive()` 策略，最多一次 HTTP 尝试。限流等待、HTTP 和换源消耗同一预算；取消或预算耗尽抛出 `MarketDataAccessException`，不会伪装为空列表，也不会缓存迟到结果。技术指标入口通过该 K 线入口读取数据，同样受此约束。
 

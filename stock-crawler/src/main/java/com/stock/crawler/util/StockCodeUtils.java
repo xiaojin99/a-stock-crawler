@@ -74,7 +74,7 @@ public final class StockCodeUtils {
         if (code.startsWith("0") || code.startsWith("2") || code.startsWith("3")) {
             return "sz";
         }
-        if (code.startsWith("4") || code.startsWith("8")) {
+        if (code.startsWith("4") || code.startsWith("8") || code.startsWith("920")) {
             return "bj";
         }
         throw new IllegalArgumentException("Cannot infer stock market for code: " + code);

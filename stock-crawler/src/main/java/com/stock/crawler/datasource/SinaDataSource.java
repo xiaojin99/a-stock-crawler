@@ -1,30 +1,30 @@
 package com.stock.crawler.datasource;
 
-import com.stock.crawler.model.KLineData;
-import com.stock.crawler.model.PriceAdjustment;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.kline.KLineInstruments;
 import com.stock.crawler.kline.KLineValidator;
+import com.stock.crawler.model.KLineData;
+import com.stock.crawler.model.PriceAdjustment;
 import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
 import com.stock.crawler.util.ParseUtils;
+import com.stock.crawler.util.StockCodeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.stock.crawler.exception.MarketDataAccessException;
-
 import java.io.IOException;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -36,15 +36,15 @@ public class SinaDataSource implements MarketDataSource {
 
     private static final Logger log = LoggerFactory.getLogger(SinaDataSource.class);
 
-    private static final String SINA_QUOTE_URL = "http://hq.sinajs.cn/rn=%d&list=%s";
+    private static final String SINA_QUOTE_URL = "https://hq.sinajs.cn/rn=%d&list=%s";
     private static final String SINA_SUGGEST_URL =
             "https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15&key=%s&name=suggestdata_";
     // 新浪 K 线 API: scale=240(日K), 1200(周K), 5200(月K)
     private static final String SINA_KLINE_URL =
-            "http://quotes.sina.cn/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData?symbol=%s&scale=%d&ma=no&datalen=%d";
+            "https://quotes.sina.cn/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData?symbol=%s&scale=%d&ma=no&datalen=%d";
     private static final DateTimeFormatter KLINE_DATE = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final DateTimeFormatter QUOTE_TIME =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
 
     private final HttpBodyFetcher httpBodyFetcher;
     private final ObjectMapper objectMapper;
@@ -71,111 +71,45 @@ public class SinaDataSource implements MarketDataSource {
         }
         try {
             String codesParam = String.join(",", stockCodes);
-            String url = String.format(SINA_QUOTE_URL, System.currentTimeMillis(), codesParam);
+            String url = String.format(Locale.ROOT, SINA_QUOTE_URL, System.currentTimeMillis(), codesParam);
             String body = httpBodyFetcher.get(
                     url,
-                    Map.of("Referer", "http://finance.sina.com.cn"),
+                    Map.of("Referer", "https://finance.sina.com.cn"),
                     CrawlerRequestPolicy.interactive());
-            return parseSinaQuotes(body);
+            return QuoteResponseParser.parse(getName(), "var hq_str_", body, this::parseSinaRow);
         } catch (IOException ex) {
-            log.warn("sina_quote_io_failed message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
-        } catch (RuntimeException ex) {
-            log.warn("sina_quote_runtime_failed message={}", ex.getMessage(), ex);
-            return new ArrayList<>();
+            throw new MarketDataAccessException(getName(), "quote",
+                    "Sina quote request failed for " + stockCodes.size() + " stock code(s)", ex);
         }
     }
 
-    /**
-     * 解析新浪行情数据
-     * 格式: var hq_str_sh600519="贵州茅台,1800.00,..."
-     */
-    private List<StockQuote> parseSinaQuotes(String body) {
-        List<StockQuote> quotes = new ArrayList<>();
-        String[] lines = body.split(";");
-
-        for (String line : lines) {
-            if (line == null || line.trim().isEmpty()) {
-                continue;
-            }
-            try {
-                int eqIndex = line.indexOf("=\"");
-                if (eqIndex == -1) {
-                    continue;
-                }
-                String code = line.substring(line.indexOf("_str_") + 5, eqIndex);
-                String data = line.substring(eqIndex + 2, line.length() - 1);
-
-                if (data.isEmpty()) {
-                    continue;
-                }
-                String[] fields = data.split(",");
-                if (fields.length < 32) {
-                    continue;
-                }
-
-                BigDecimal price = ParseUtils.parseRequiredBigDecimal(fields[3]);
-                BigDecimal preClose = ParseUtils.parseRequiredBigDecimal(fields[2]);
-                BigDecimal open = ParseUtils.parseRequiredBigDecimal(fields[1]);
-                BigDecimal high = ParseUtils.parseRequiredBigDecimal(fields[4]);
-                BigDecimal low = ParseUtils.parseRequiredBigDecimal(fields[5]);
-                if (isUnavailableQuoteSnapshot(price, preClose)) {
-                    log.debug("sina_quote_unavailable_snapshot code={} price={} preClose={}",
-                            code, price, preClose);
-                    continue;
-                }
-                validateQuotePrices(price, preClose, open, high, low);
-
-                StockQuote quote = StockQuote.builder()
-                        .code(code)
-                        .name(fields[0])
-                        .open(open)
-                        .preClose(preClose)
-                        .price(price)
-                        .high(high)
-                        .low(low)
-                        .volume(ParseUtils.parseRequiredLong(fields[8]))
-                        .amount(ParseUtils.parseRequiredBigDecimal(fields[9]))
-                        .bid1Price(ParseUtils.parseNullableBigDecimal(fields[10]))
-                        .bid1Volume(ParseUtils.parseNullableLong(fields[11]))
-                        .ask1Price(ParseUtils.parseNullableBigDecimal(fields[20]))
-                        .ask1Volume(ParseUtils.parseNullableLong(fields[21]))
-                        .source("Sina")
-                        .time(LocalDateTime.parse(fields[30] + " " + fields[31], QUOTE_TIME))
-                        .build();
-
-                // 计算涨跌
-                if (quote.getPreClose() != null && quote.getPreClose().compareTo(BigDecimal.ZERO) > 0) {
-                    quote.setChange(quote.getPrice().subtract(quote.getPreClose()));
-                    quote.setChangePercent(quote.getChange()
-                            .multiply(new BigDecimal("100"))
-                            .divide(quote.getPreClose(), 2, RoundingMode.HALF_UP));
-                }
-                quotes.add(quote);
-            } catch (RuntimeException ex) {
-                log.warn("sina_quote_parse_failed line={} message={}", line, ex.getMessage(), ex);
-            }
+    private StockQuote parseSinaRow(String code, String data) {
+        String[] fields = data.split(",", -1);
+        if (fields.length < 32) {
+            return null;
         }
-        return quotes;
-    }
-
-    private void validateQuotePrices(
-            BigDecimal price,
-            BigDecimal preClose,
-            BigDecimal open,
-            BigDecimal high,
-            BigDecimal low) {
-        if (price.signum() < 0 || preClose.signum() < 0
-                || open.signum() < 0 || high.signum() < 0 || low.signum() < 0) {
-            throw new IllegalArgumentException("Sina quote contains invalid price values");
+        // 新浪沪市指数累计量按手返回，深市指数和个股按股返回。盘口按量、价交替排列。
+        long volume = ParseUtils.parseRequiredLong(fields[8]);
+        if (code.startsWith("sh000")) {
+            volume = Math.multiplyExact(volume, 100L);
         }
-        if (high.signum() > 0 && low.signum() > 0 && high.compareTo(low) < 0) {
-            throw new IllegalArgumentException("Sina quote high price is below low price");
-        }
-    }
-
-    private boolean isUnavailableQuoteSnapshot(BigDecimal price, BigDecimal preClose) {
-        return price.signum() == 0 || preClose.signum() == 0;
+        return StockQuote.builder()
+                .code(code)
+                .name(fields[0])
+                .open(ParseUtils.parseRequiredBigDecimal(fields[1]))
+                .preClose(ParseUtils.parseRequiredBigDecimal(fields[2]))
+                .price(ParseUtils.parseRequiredBigDecimal(fields[3]))
+                .high(ParseUtils.parseRequiredBigDecimal(fields[4]))
+                .low(ParseUtils.parseRequiredBigDecimal(fields[5]))
+                .volume(volume)
+                .amount(ParseUtils.parseRequiredBigDecimal(fields[9]))
+                .bid1Volume(QuoteResponseParser.orderVolume(fields[10], 1))
+                .bid1Price(QuoteResponseParser.orderPrice(fields[11]))
+                .ask1Volume(QuoteResponseParser.orderVolume(fields[20], 1))
+                .ask1Price(QuoteResponseParser.orderPrice(fields[21]))
+                .source(getName())
+                .time(LocalDateTime.parse(fields[30] + " " + fields[31], QUOTE_TIME))
+                .build();
     }
 
     @Override
@@ -188,13 +122,14 @@ public class SinaDataSource implements MarketDataSource {
         try {
             int scale = getSinaScale(period);
             int count = Math.min(Math.max(1, days), maxDailyKLineBars());
-            String url = String.format(SINA_KLINE_URL, stockCode, scale, count);
+            String normalized = StockCodeUtils.normalizeWithMarket(stockCode);
+            String url = String.format(Locale.ROOT, SINA_KLINE_URL, normalized, scale, count);
             String body = httpBodyFetcher.get(
                     url,
-                    Map.of("Referer", "http://finance.sina.com.cn"),
+                    Map.of("Referer", "https://finance.sina.com.cn"),
                     policy);
             String actualPeriod = scale == 1200 ? "week" : scale == 5200 ? "month" : "day";
-            return parseSinaKLineData(stockCode, actualPeriod, body);
+            return parseSinaKLineData(normalized, actualPeriod, body);
         } catch (Exception ex) {
             throw new MarketDataAccessException(
                     getName(), "kline", "Sina K-line request or parsing failed", ex);
@@ -212,7 +147,7 @@ public class SinaDataSource implements MarketDataSource {
         if (period == null || period.isBlank()) {
             return true;
         }
-        return switch (period.trim().toLowerCase()) {
+        return switch (period.trim().toLowerCase(Locale.ROOT)) {
             case "day", "daily", "d", "week", "weekly", "w", "month", "monthly", "m" -> true;
             default -> false;
         };
@@ -225,7 +160,7 @@ public class SinaDataSource implements MarketDataSource {
         if (period == null || period.isBlank()) {
             return 240;
         }
-        return switch (period.trim().toLowerCase(java.util.Locale.ROOT)) {
+        return switch (period.trim().toLowerCase(Locale.ROOT)) {
             case "day", "daily" -> 240;
             case "week", "weekly", "w" -> 1200;
             case "month", "monthly", "m" -> 5200;
@@ -240,7 +175,6 @@ public class SinaDataSource implements MarketDataSource {
      */
     private List<KLineData> parseSinaKLineData(String stockCode, String period, String body)
             throws IOException {
-        List<KLineData> klineList = new ArrayList<>();
         // 移除 JSONP 包装: =([...]);  -> [...]
         int start = body.indexOf("([");
         int end = body.indexOf("])");
@@ -254,6 +188,9 @@ public class SinaDataSource implements MarketDataSource {
             throw new IOException("Sina K-line response structure is invalid");
         }
 
+        List<KLineData> klineList = new ArrayList<>(array.size());
+        PriceAdjustment adjustment = KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
+                : KLineInstruments.isMainlandStock(stockCode) ? PriceAdjustment.UNADJUSTED : PriceAdjustment.UNKNOWN;
         for (JsonNode node : array) {
             KLineData kline = KLineData.builder()
                     .code(stockCode)
@@ -263,8 +200,7 @@ public class SinaDataSource implements MarketDataSource {
                     .low(ParseUtils.parseRequiredBigDecimal(textValue(node, "low", null)))
                     .close(ParseUtils.parseRequiredBigDecimal(textValue(node, "close", null)))
                     .volume(ParseUtils.parseNullableLong(textValue(node, "volume", null)))
-                    .adjustment(KLineInstruments.isIndex(stockCode) ? PriceAdjustment.INDEX
-                            : KLineInstruments.isMainlandStock(stockCode) ? PriceAdjustment.UNADJUSTED : PriceAdjustment.UNKNOWN)
+                    .adjustment(adjustment)
                     .period(period)
                     .build();
             klineList.add(kline);
@@ -341,11 +277,11 @@ public class SinaDataSource implements MarketDataSource {
 
     private String extractSuggestCode(String[] fields) {
         for (String field : fields) {
-            String value = field == null ? "" : field.trim().toLowerCase();
+            String value = field == null ? "" : field.trim().toLowerCase(Locale.ROOT);
             if (value.matches("^(sh|sz|bj)\\d{6}$") || value.matches("^hk\\d+$")) {
                 return value;
             }
-            if (value.matches("^\\d{6}\\.(sh|sz)$")) {
+            if (value.matches("^\\d{6}\\.(sh|sz|bj)$")) {
                 String[] parts = value.split("\\.");
                 if (parts.length == 2) {
                     return parts[1] + parts[0];
@@ -353,7 +289,7 @@ public class SinaDataSource implements MarketDataSource {
             }
         }
         if (fields.length > 3) {
-            return fields[3] == null ? "" : fields[3].trim().toLowerCase();
+            return fields[3] == null ? "" : fields[3].trim().toLowerCase(Locale.ROOT);
         }
         return "";
     }

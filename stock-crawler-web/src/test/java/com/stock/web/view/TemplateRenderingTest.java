@@ -1,17 +1,27 @@
 package com.stock.web.view;
 
 import com.stock.crawler.model.HotItem;
+import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.LongHuBangItem;
 import com.stock.crawler.model.MarketHotBoard;
 import com.stock.crawler.model.MarketHotItem;
 import com.stock.crawler.model.MarketNewsItem;
+import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.model.StockRankItem;
+import com.stock.crawler.model.VolumeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.thymeleaf.context.Context;
+import org.thymeleaf.context.WebContext;
 import org.thymeleaf.spring6.SpringTemplateEngine;
 import org.thymeleaf.templateresolver.ClassLoaderTemplateResolver;
 import org.thymeleaf.templatemode.TemplateMode;
+import org.thymeleaf.web.servlet.JakartaServletWebApplication;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -21,6 +31,38 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class TemplateRenderingTest {
 
     private final SpringTemplateEngine templateEngine = createTemplateEngine();
+
+    @Test
+    void quoteDisplaysSharesAndOrderBookWithoutConvertingTwice() {
+        WebContext context = webContext();
+        context.setVariable("quote", StockQuote.builder().code("sh688001").price(BigDecimal.TEN)
+                .marketCap(new BigDecimal("1021846000000")).volume(12345L)
+                .bid1Volume(1400L).ask1Volume(2500L).build());
+        String html = templateEngine.process("quote", context);
+        assertTrue(html.contains("成交量（股）"));
+        assertTrue(html.contains(">12345<"));
+        assertTrue(html.contains("总市值（亿元）") && html.contains(">10218.46<"));
+        assertTrue(html.contains("买一量（股）") && html.contains(">1400<"));
+        assertTrue(html.contains("卖一量（股）") && html.contains(">2500<"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"LOT,成交量（手）", "SHARE,成交量（股）", "UNKNOWN,成交量"})
+    void klineDisplaysOnlyDeclaredVolumeUnits(VolumeUnit unit, String heading) {
+        WebContext context = webContext();
+        context.setVariable("period", "day");
+        context.setVariable("days", 30);
+        context.setVariable("klines", List.of(KLineData.builder().volume(12345L).volumeUnit(unit).build()));
+        String html = templateEngine.process("kline", context);
+        assertTrue(html.contains("<th>" + heading + "</th>"));
+        assertTrue(html.contains(">12345<"));
+    }
+
+    private WebContext webContext() {
+        var request = new MockHttpServletRequest();
+        var app = JakartaServletWebApplication.buildApplication(request.getServletContext());
+        return new WebContext(app.buildExchange(request, new MockHttpServletResponse()));
+    }
 
     @Test
     void rankTemplateRendersItemsWithMissingMarketFields() {

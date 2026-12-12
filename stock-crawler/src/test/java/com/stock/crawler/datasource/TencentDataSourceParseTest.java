@@ -41,7 +41,8 @@ class TencentDataSourceParseTest {
         fields[37] = "187040";
         fields[38] = "0.55";
         fields[39] = "23.45";
-        fields[44] = "410.88";
+        fields[44] = "321.10"; // 流通市值，不能回填为总市值
+        fields[45] = "410.88";
         fields[46] = "11.51";
 
         String body = "v_sh600519=\"" + String.join("~", fields) + "\";";

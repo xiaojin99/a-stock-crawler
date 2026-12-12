@@ -12,12 +12,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -130,6 +133,158 @@ class StockMarketServiceTest {
         assertEquals(2, quotes.size());
         assertEquals("sh600519", quotes.get(0).getCode());
         assertEquals("sz000001", quotes.get(1).getCode());
+    }
+
+    @Test
+    void quoteSnapshotsAreIsolatedFromSourceCacheAndDuplicateResults() {
+        LocalDateTime time = LocalDateTime.of(2026, 7, 13, 14, 59, 58);
+        StockQuote original = StockQuote.builder().code("600519.SH").name("贵州茅台")
+                .price(BigDecimal.TEN).preClose(BigDecimal.valueOf(9)).open(BigDecimal.valueOf(8))
+                .high(BigDecimal.valueOf(11)).low(BigDecimal.valueOf(7)).volume(100L).amount(BigDecimal.valueOf(1000))
+                .change(BigDecimal.ONE).changePercent(new BigDecimal("11.11")).turnoverRate(new BigDecimal("0.7"))
+                .pe(BigDecimal.valueOf(15)).pb(BigDecimal.valueOf(3)).marketCap(BigDecimal.valueOf(30000))
+                .bid1Price(new BigDecimal("9.99")).bid1Volume(200L)
+                .ask1Price(new BigDecimal("10.01")).ask1Volume(300L)
+                .time(time).source("Primary").stale(true).build();
+        var source = new BatchQuoteDataSource(codes -> List.of(original));
+        var service = new StockMarketService(List.of(source), new TechnicalIndicatorService());
+
+        List<StockQuote> quotes = service.getRealTimeQuotes(List.of("600519", "sh600519"));
+        assertEquals(List.of("sh600519"), source.requestedCodes);
+        assertEquals("600519.SH", original.getCode());
+        assertEquals(2, quotes.size());
+        quotes.getFirst().setPrice(BigDecimal.ZERO);
+        assertEquals(BigDecimal.TEN, quotes.getLast().getPrice());
+        quotes.getLast().setStale(false);
+        original.setPrice(BigDecimal.ONE);
+
+        StockQuote cached = service.getQuote("600519.SH");
+        assertEquals("sh600519", cached.getCode());
+        assertEquals("贵州茅台", cached.getName());
+        assertEquals(BigDecimal.TEN, cached.getPrice());
+        assertEquals(original.getPreClose(), cached.getPreClose());
+        assertEquals(original.getOpen(), cached.getOpen());
+        assertEquals(original.getHigh(), cached.getHigh());
+        assertEquals(original.getLow(), cached.getLow());
+        assertEquals(original.getVolume(), cached.getVolume());
+        assertEquals(original.getAmount(), cached.getAmount());
+        assertEquals(original.getChange(), cached.getChange());
+        assertEquals(original.getChangePercent(), cached.getChangePercent());
+        assertEquals(original.getTurnoverRate(), cached.getTurnoverRate());
+        assertEquals(original.getPe(), cached.getPe());
+        assertEquals(original.getPb(), cached.getPb());
+        assertEquals(original.getMarketCap(), cached.getMarketCap());
+        assertEquals(original.getBid1Price(), cached.getBid1Price());
+        assertEquals(original.getBid1Volume(), cached.getBid1Volume());
+        assertEquals(original.getAsk1Price(), cached.getAsk1Price());
+        assertEquals(original.getAsk1Volume(), cached.getAsk1Volume());
+        assertEquals(time, cached.getTime());
+        assertEquals("Primary", cached.getSource());
+        assertTrue(cached.isStale());
+        cached.setCode("sz000001");
+        assertEquals("sh600519", service.getQuote("600519").getCode());
+        assertEquals(1, source.callCount);
+    }
+
+    @Test
+    void invalidRowsDoNotDiscardGoodRowsOrPreventPartialFallback() {
+        var primary = new BatchQuoteDataSource(codes -> List.of(
+                StockQuote.builder().code("invalid").price(BigDecimal.TEN).build(),
+                StockQuote.builder().code("sz000001").price(BigDecimal.ZERO).build(),
+                StockQuote.builder().code("sh600000").price(BigDecimal.valueOf(-1)).build(),
+                StockQuote.builder().code("sz300750").build(),
+                StockQuote.builder().code("sh600519").price(BigDecimal.TEN).build(),
+                StockQuote.builder().code("600519").price(BigDecimal.ONE).build(),
+                StockQuote.builder().code("sz000002").price(BigDecimal.TEN).build()));
+        var fallback = new BatchQuoteDataSource();
+        var service = new StockMarketService(List.of(primary, fallback), new TechnicalIndicatorService());
+
+        var result = service.getRealTimeQuotes(List.of("000001", "600519", "600000", "300750", "600519.SH"));
+
+        assertEquals(List.of("sz000001", "sh600000", "sz300750"), fallback.requestedCodes);
+        assertEquals(List.of("sz000001", "sh600519", "sh600000", "sz300750", "sh600519"),
+                result.stream().map(StockQuote::getCode).toList());
+        assertEquals(BigDecimal.TEN, result.get(1).getPrice());
+        assertEquals(BigDecimal.TEN, result.getLast().getPrice());
+    }
+
+    @Test
+    void quoteInterruptionRestoresFlagAndPreventsFallback() {
+        var primary = new BatchQuoteDataSource(codes -> {
+            throw new MarketDataAccessException("Primary", "quote", "cancelled", new InterruptedException());
+        });
+        var fallback = new BatchQuoteDataSource();
+        var service = new StockMarketService(List.of(primary, fallback), new TechnicalIndicatorService());
+        try {
+            assertThrows(MarketDataAccessException.class, () -> service.getQuote("600519"));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(0, fallback.callCount);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void interruptedQuoteResultIsNotCachedAndDoesNotFallBack() {
+        var primary = new BatchQuoteDataSource(codes -> {
+            Thread.currentThread().interrupt();
+            return List.of(StockQuote.builder().code("600519").price(BigDecimal.TEN).build());
+        });
+        var fallback = new BatchQuoteDataSource();
+        var service = new StockMarketService(List.of(primary, fallback), new TechnicalIndicatorService());
+        try {
+            assertThrows(MarketDataAccessException.class,
+                    () -> service.getRealTimeQuotes(List.of("600519", "000001")));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertThrows(MarketDataAccessException.class, () -> service.getQuote("600519"));
+            assertEquals(1, primary.callCount);
+            assertEquals(0, fallback.callCount);
+            assertTrue(Thread.interrupted());
+            assertThrows(MarketDataAccessException.class, () -> service.getQuote("600519"));
+            assertEquals(2, primary.callCount);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void socketTimeoutStillAllowsQuoteFallback() {
+        var primary = new BatchQuoteDataSource(codes -> {
+            throw new MarketDataAccessException("Primary", "quote", "timeout", new SocketTimeoutException());
+        });
+        var fallback = new BatchQuoteDataSource();
+        var service = new StockMarketService(List.of(primary, fallback), new TechnicalIndicatorService());
+
+        assertEquals("BatchQuote", service.getQuote("600519").getSource());
+        assertFalse(Thread.currentThread().isInterrupted());
+        assertEquals(1, fallback.callCount);
+    }
+
+    @Test
+    void klineSkipsSourcesWithoutDailySupportForRequestedInstrument() {
+        TrackingKLineDataSource unsupported = new TrackingKLineDataSource(List.of(), 1) {
+            @Override public boolean supportsKLine(String code, String period) {
+                assertEquals("sz300750", code);
+                assertEquals("day", period);
+                return false;
+            }
+        };
+        var supported = new TrackingKLineDataSource(List.of(
+                kline("2026-01-02", "11"), kline("2026-02-02", "12")), 2);
+        var service = new StockMarketService(List.of(unsupported, supported), new TechnicalIndicatorService());
+
+        assertEquals(1, service.getKLineData("300750", "month", 1).size());
+        assertEquals(0, unsupported.callCount);
+        assertEquals(1, supported.callCount);
+    }
+
+    @Test
+    void nonPositiveKlineWindowSkipsProviders() {
+        var source = new TrackingKLineDataSource(List.of(), 1);
+        var service = new StockMarketService(List.of(source), new TechnicalIndicatorService());
+        assertTrue(service.getKLineData("300750", "day", 0).isEmpty());
+        assertTrue(service.getKLineData("300750", "month", -1).isEmpty());
+        assertEquals(0, source.callCount);
     }
 
     @Test
@@ -254,6 +409,22 @@ class StockMarketServiceTest {
     private static class BatchQuoteDataSource implements MarketDataSource {
         private int callCount;
         private List<String> requestedCodes = new ArrayList<>();
+        private final Function<List<String>, List<StockQuote>> response;
+
+        private BatchQuoteDataSource() {
+            this(codes -> codes.stream()
+                    .map(code -> StockQuote.builder()
+                            .code(code)
+                            .name(code)
+                            .price(BigDecimal.ONE)
+                            .source("BatchQuote")
+                            .build())
+                    .toList());
+        }
+
+        private BatchQuoteDataSource(Function<List<String>, List<StockQuote>> response) {
+            this.response = response;
+        }
 
         @Override
         public String getName() {
@@ -264,14 +435,7 @@ class StockMarketServiceTest {
         public List<StockQuote> getRealTimeQuotes(List<String> stockCodes) {
             callCount++;
             requestedCodes = new ArrayList<>(stockCodes);
-            return stockCodes.stream()
-                    .map(code -> StockQuote.builder()
-                            .code(code)
-                            .name(code)
-                            .price(BigDecimal.ONE)
-                            .source("BatchQuote")
-                            .build())
-                    .toList();
+            return response.apply(stockCodes);
         }
 
         @Override
