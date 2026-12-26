@@ -24,10 +24,16 @@
 | 缺少 `fenbu`、非法桶、负数、重复桶、非整数和过期 `qdate` 均失败 | `rejectsInvalidDistributionResponses` |
 | 总数必须在 1000～10000，且不能小于活跃数 | `rejectsTotalOutsideExpectedRange`、`rejectsActiveCountGreaterThanTotalCount` |
 | `averageChangePercent` 为 `null`，不使用区间中点伪造平均涨跌幅 | `fetchesOnlyDistributionAndTotalThenBuildsVersionTwoSnapshot` |
-| 真实环境中总数合理，涨跌停池可用时 `±11` 与池总数严格一致 | `MarketBreadthServiceIntegrationTest` |
+| 真实环境中总数合理，涨跌停统计与同一份分布的 `±11` 严格一致，检查同日涨跌停池的日期、总数和分页结构 | `MarketBreadthServiceIntegrationTest` |
 
 ## 实现备注
 
 - 分布来源为 `push2ex.eastmoney.com/getTopicZDFenBu`。
 - `push2.eastmoney.com` 在真实测试中出现提前断流，总数请求改用同接口的 `push2delay.eastmoney.com` 节点。
 - 运行时不请求涨跌停池，也不回退到分页抓取；失败交由 AgentInvest 保留旧快照。
+
+## 联网验证口径
+
+- 按上海时间先验证服务会拒绝跨日分布。若行情日期早于今天，仅允许交易日历确认的最近一个交易日。交易日 09:30 起仍返回旧行情会失败。休市或盘前仅在测试中固定时钟回放同一份分布，生产服务继续执行当天日期校验。
+- 涨停池和跌停池分别传入 `sort=fbt:asc`、`sort=fund:asc`。缺少排序参数时实测返回 `rc=102`，旧用例会跳过。现在响应异常、日期不符、缺少总数或分页不合法都会失败。
+- 涨跌停池与涨跌分布是独立接口。同日两者数量不一致时，GitHub Actions 输出带日期和两个原始计数的警告。聚合值与原始分布不一致时测试失败。
