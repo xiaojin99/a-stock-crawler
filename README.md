@@ -161,7 +161,7 @@ API 返回统一的数据包装结构。抓取失败、空数据或第三方接�
 仓库内置 GitHub Actions：
 
 - `push` 和 `pull_request`：运行 `mvn test`。
-- `workflow_dispatch` 和定时任务：运行 `mvn -pl stock-crawler test -Dintegration=true`，覆盖需要网络的集成测试。
+- 联网集成测试仅手动触发。在 GitHub 的 **Actions → CI → Run workflow** 中选择分支并运行，工作流会执行单元测试和 `mvn -pl stock-crawler test -Dintegration=true`。
 
 网络集成测试依赖第三方站点可用性。遇到第三方接口限流、页面结构调整或临时不可用时，需要先区分是项目解析逻辑问题，还是外部数据源变化。
 
