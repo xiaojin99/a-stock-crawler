@@ -4,18 +4,24 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.model.DataResult;
 import com.stock.crawler.model.MarketBreadthSnapshot;
+import com.stock.crawler.model.MarketLimitPools;
 import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
+import com.stock.crawler.util.RequestDeadline;
+import com.stock.crawler.util.StockCodeUtils;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -40,6 +46,12 @@ public class MarketBreadthService {
     private static final Map<String, String> REQUEST_HEADERS =
             Map.of("Referer", "https://quote.eastmoney.com/center/gridlist.html");
 
+    private static final String POOL_URL =
+            "https://push2ex.eastmoney.com/getTopic%sPool"
+                    + "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
+                    + "&Pageindex=0&pagesize=1000&sort=%s&date=%s";
+
+    private static final String POOL_SOURCE = "eastmoney-limit-pools";
     private final HttpGetter httpGetter;
     private final Clock clock;
     private final ObjectMapper objectMapper;
@@ -61,6 +73,58 @@ public class MarketBreadthService {
         } catch (IOException | RuntimeException ex) {
             return DataResult.failure(SOURCE, ex.getMessage(), elapsedMs(startedAt));
         }
+    }
+
+    /** 两个请求共享总预算，任何一侧失效都不发布半份名单。 */
+    public DataResult<MarketLimitPools> getLimitPools(LocalDate tradeDate) {
+        long start = System.nanoTime();
+        try {
+            String date = DateTimeFormatter.BASIC_ISO_DATE.format(tradeDate);
+            var policy = CrawlerRequestPolicy.interactive()
+                    .withDeadline(RequestDeadline.after(Duration.ofSeconds(10)));
+            var up = loadPool("ZT", "fbt:asc", date, "lbc", policy);
+            var down = loadPool("DT", "fund:asc", date, "days", policy);
+            var pools = new MarketLimitPools(tradeDate, clock.instant(), up, down);
+            return DataResult.success(pools, POOL_SOURCE, elapsedMs(start));
+        } catch (IOException | RuntimeException ex) {
+            // 不向调用方透传包含查询参数和原始响应的网络错误。
+            return DataResult.failure(POOL_SOURCE, "limit pools unavailable: " + ex.getClass().getSimpleName(),
+                    elapsedMs(start));
+        }
+    }
+
+    private List<MarketLimitPools.Entry> loadPool(String type, String sort, String date, String streak,
+                                                  CrawlerRequestPolicy policy) throws IOException {
+        String body = httpGetter.get(POOL_URL.formatted(type, sort, date),
+                Map.of("Referer", "https://quote.eastmoney.com/"), policy);
+        JsonNode root = objectMapper.readTree(body);
+        validateSuccessResponse(root, type);
+        JsonNode data = root.path("data");
+        JsonNode rows = data.path("pool");
+        int count = poolInteger(data.path("tc"));
+        if (!date.equals(data.path("qdate").asText()) || !rows.isArray()
+                || count > 1000 || rows.size() != count) {
+            throw new IOException("wrong date or incomplete " + type + " pool");
+        }
+        var entries = new ArrayList<MarketLimitPools.Entry>(count);
+        for (JsonNode row : rows) {
+            String code = row.path("c").textValue();
+            if (code == null || !row.path("fund").isNumber()) throw new IOException("bad pool row");
+            String symbol = StockCodeUtils.normalizeWithMarket(code);
+            if (code.length() != 6 || poolInteger(row.path("m")) != (symbol.startsWith("sh") ? 1 : 0)) {
+                throw new IOException("invalid pool exchange");
+            }
+            entries.add(new MarketLimitPools.Entry(symbol, row.path("n").textValue(),
+                    row.path("fund").decimalValue(), poolInteger(row.path(streak))));
+        }
+        return entries;
+    }
+
+    private int poolInteger(JsonNode value) throws IOException {
+        if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() < 0) {
+            throw new IOException("invalid pool integer");
+        }
+        return value.intValue();
     }
 
     private MarketBreadthSnapshot fetchAndAggregate() throws IOException {

@@ -7,6 +7,7 @@ import com.stock.crawler.model.FinancialIndicator;
 import com.stock.crawler.model.FundFlowPoint;
 import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.MarketBreadthSnapshot;
+import com.stock.crawler.model.MarketLimitPools;
 import com.stock.crawler.model.MarketNewsItem;
 import com.stock.crawler.model.ResearchReport;
 import com.stock.crawler.model.ShareholderConcentration;
@@ -18,6 +19,7 @@ import com.stock.crawler.model.TradingCalendarSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.List;
@@ -109,6 +111,11 @@ public class DefaultAStockDataClient implements AStockDataClient {
     @Override
     public DataResult<MarketBreadthSnapshot> getMarketBreadth() {
         return marketBreadthService.getMarketBreadth();
+    }
+
+    @Override
+    public DataResult<MarketLimitPools> getLimitPools(LocalDate tradeDate) {
+        return marketBreadthService.getLimitPools(tradeDate);
     }
 
     @Override

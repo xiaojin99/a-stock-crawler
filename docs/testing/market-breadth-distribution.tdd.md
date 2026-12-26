@@ -24,13 +24,13 @@
 | 缺少 `fenbu`、非法桶、负数、重复桶、非整数和过期 `qdate` 均失败 | `rejectsInvalidDistributionResponses` |
 | 总数必须在 1000～10000，且不能小于活跃数 | `rejectsTotalOutsideExpectedRange`、`rejectsActiveCountGreaterThanTotalCount` |
 | `averageChangePercent` 为 `null`，不使用区间中点伪造平均涨跌幅 | `fetchesOnlyDistributionAndTotalThenBuildsVersionTwoSnapshot` |
-| 真实环境中总数合理，涨跌停统计与同一份分布的 `±11` 严格一致，检查同日涨跌停池的日期、总数和分页结构 | `MarketBreadthServiceIntegrationTest` |
+| 真实环境中总数合理，涨跌停统计与同一份分布的 `±11` 严格一致，检查同日涨跌停池的日期、总数和完整明细 | `MarketBreadthServiceIntegrationTest` |
 
 ## 实现备注
 
 - 分布来源为 `push2ex.eastmoney.com/getTopicZDFenBu`。
 - `push2.eastmoney.com` 在真实测试中出现提前断流，总数请求改用同接口的 `push2delay.eastmoney.com` 节点。
-- 运行时不请求涨跌停池，也不回退到分页抓取；失败交由 AgentInvest 保留旧快照。
+- 市场广度主请求不抓取涨跌停池，也不回退到分页抓取。调用方可独立调用 `getLimitPools(tradeDate)` 获取同日两池的完整名单、封单金额（元）和连续封板天数。任一侧响应异常、日期不符或明细不全时整组失败。
 
 ## 联网验证口径
 

@@ -7,6 +7,7 @@ import com.stock.crawler.model.FinancialIndicator;
 import com.stock.crawler.model.FundFlowPoint;
 import com.stock.crawler.model.KLineData;
 import com.stock.crawler.model.MarketBreadthSnapshot;
+import com.stock.crawler.model.MarketLimitPools;
 import com.stock.crawler.model.MarketNewsItem;
 import com.stock.crawler.model.ResearchReport;
 import com.stock.crawler.model.ShareholderConcentration;
@@ -16,6 +17,7 @@ import com.stock.crawler.model.StockQuote;
 import com.stock.crawler.model.TechnicalIndicators;
 import com.stock.crawler.model.TradingCalendarSnapshot;
 
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 
@@ -33,6 +35,11 @@ public interface AStockDataClient {
     DataResult<TradingCalendarSnapshot> getTradingCalendar(YearMonth month);
 
     DataResult<MarketBreadthSnapshot> getMarketBreadth();
+
+    /** 仅供独立后台刷新，避免在市场广度或报价的请求链上抓取。 */
+    default DataResult<MarketLimitPools> getLimitPools(LocalDate tradeDate) {
+        return DataResult.failure("market-limit-pools", "Limit pools unsupported", 0L);
+    }
 
     DataResult<TechnicalIndicators> getTechnicalIndicators(String stockCode, int days);
 

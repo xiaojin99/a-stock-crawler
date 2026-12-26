@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stock.crawler.model.DataResult;
 import com.stock.crawler.model.MarketBreadthSnapshot;
+import com.stock.crawler.model.MarketLimitPools;
 import com.stock.crawler.model.TradingCalendarDay;
 import com.stock.crawler.model.TradingCalendarSnapshot;
 import com.stock.crawler.model.TradingDayStatus;
@@ -36,11 +37,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class MarketBreadthServiceIntegrationTest {
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
-    private static final String POOL_URL =
-            "https://push2ex.eastmoney.com/getTopic%sPool"
-                    + "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
-                    + "&Pageindex=0&pagesize=1&sort=%s&date=%s";
-
     private final ObjectMapper json = new ObjectMapper();
     private String distribution;
 
@@ -104,8 +100,14 @@ class MarketBreadthServiceIntegrationTest {
         JsonNode buckets = data.path("fenbu");
         assertEquals(bucketCount(buckets, "11"), snapshot.getLimitUpCount());
         assertEquals(bucketCount(buckets, "-11"), snapshot.getLimitDownCount());
-        checkPool("ZT", "fbt:asc", tradeDate, snapshot.getLimitUpCount(), total);
-        checkPool("DT", "fund:asc", tradeDate, snapshot.getLimitDownCount(), total);
+        // 复用同一对真实名单验证明细契约与广度差异，避免重复抓取导致限流和时间偏差。
+        var pools = new DefaultAStockDataClient().getLimitPools(quoteDate);
+        assertTrue(pools.isSuccess(), pools.getMessage());
+        MarketLimitPools pair = pools.getData();
+        assertEquals(quoteDate, pair.tradeDate());
+        assertTrue(pair.up().size() + pair.down().size() <= total);
+        checkPool("ZT", tradeDate, snapshot.getLimitUpCount(), pair.up().size(), total);
+        checkPool("DT", tradeDate, snapshot.getLimitDownCount(), pair.down().size(), total);
     }
 
     private String fetch(String url, Map<String, String> headers, CrawlerRequestPolicy policy) throws IOException {
@@ -144,21 +146,8 @@ class MarketBreadthServiceIntegrationTest {
         return 0;
     }
 
-    private void checkPool(String pool, String sort, String tradeDate, int count, int marketSize) throws IOException {
-        String response = HttpUtils.getEastMoney(
-                POOL_URL.formatted(pool, sort, tradeDate),
-                Map.of("Referer", "https://quote.eastmoney.com/"),
-                CrawlerRequestPolicy.backgroundNews());
-        JsonNode root = json.readTree(response);
-        assertEquals(0, root.path("rc").asInt(-1), pool + " pool request failed");
-        JsonNode data = root.path("data");
-        assertEquals(tradeDate, data.path("qdate").asText(), pool + " pool date");
-        JsonNode total = data.path("tc");
-        assertTrue(total.isIntegralNumber() && total.canConvertToInt(), pool + " pool has no integer data.tc");
-        int poolCount = total.intValue();
-        assertTrue(poolCount >= 0 && poolCount <= marketSize, pool + " invalid total: " + poolCount);
-        assertTrue(data.path("pool").isArray(), pool + " missing pool list");
-        assertEquals(Math.min(1, poolCount), data.path("pool").size(), pool + " first page size");
+    private void checkPool(String pool, String tradeDate, int count, int poolCount, int marketSize) {
+        assertTrue(poolCount <= marketSize, pool + " invalid total: " + poolCount);
         // 两个上游接口独立发布，同日数据也可能不一致。保留可见告警，不修改聚合值。
         if (poolCount != count) {
             System.out.printf("::warning title=EastMoney market breadth::%s %s distribution=%d pool=%d%n",
