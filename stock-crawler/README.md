@@ -472,7 +472,14 @@ for (StockRankItem item : items) {
 
 行情与 K 线默认按低封禁风险优先：腾讯财经（实时行情/估值）→ 百度股市通（日 K）→ 新浪财经（K 线兜底/搜索）→ 东方财富（末位兜底与独有数据）。东方财富仅用于其独有或明确请求的数据，例如龙虎榜、研报、股吧、人气榜、财务指标、资金流、概念归因和公告新闻补充，不再阻塞实时行情热路径。
 
-所有 `eastmoney.com` / `dfcfw.com` 请求都通过 `HttpUtils.getEastMoney(...)` 或 `HttpUtils` 内部识别后统一串行限流，默认最小间隔为 `1200ms + 100~500ms` 抖动，并带网络异常重试。批量任务可通过 JVM 参数调大间隔：
+所有 `eastmoney.com` / `dfcfw.com` 请求默认共享限流，最小间隔为 2000 毫秒，另加 100 至 500 毫秒随机抖动。启动 JVM 时可按需启用两个独立的限速分组。
+
+- `-Dstockcrawler.eastmoney.separatePush2Throttle=true` 让画像和概念等 `push2.eastmoney.com` 请求独立限速。
+- `-Dstockcrawler.eastmoney.separateDatacenterThrottle=true` 让财务、股东等 `datacenter.eastmoney.com` 请求独立限速，避免等待日资金流。
+
+其他主机继续共享原时段。每组都遵守相同的最小间隔，各组共享东财的风控冷却和熔断状态。
+
+批量任务可通过 JVM 参数调整最小间隔。
 
 ```bash
 -Dstockcrawler.eastmoney.minIntervalMs=2000

@@ -60,6 +60,10 @@ public final class HttpUtils {
     private static final int CIRCUIT_FAILURE_THRESHOLD = 3;
     private static final long EASTMONEY_MIN_INTERVAL_MS =
             Long.getLong("stockcrawler.eastmoney.minIntervalMs", 2000L);
+    private static final boolean SEPARATE_PUSH2_THROTTLE =
+            Boolean.getBoolean("stockcrawler.eastmoney.separatePush2Throttle");
+    private static final boolean SEPARATE_DATACENTER_THROTTLE =
+            Boolean.getBoolean("stockcrawler.eastmoney.separateDatacenterThrottle");
     private static final Map<String, Long> COOLDOWN_UNTIL_MS = new ConcurrentHashMap<>();
     private static final Map<String, CircuitState> CIRCUIT_STATES = new ConcurrentHashMap<>();
     private static volatile LongSupplier currentTimeMs = System::currentTimeMillis;
@@ -261,12 +265,15 @@ public final class HttpUtils {
                 ? RequestDeadline.after(policy.callDeadline()) : policy.deadline().limit(policy.callDeadline());
         long deadlineNanos = deadline.expiresAtNanos();
         ProviderCallFailureException lastException = null;
-        boolean eastMoneyRequest = "eastmoney".equals(permit.provider);
+        // Split only the spacing between requests. Cooldown and circuit state stay provider-wide.
+        String eastMoneyKey = "eastmoney".equals(permit.provider)
+                ? eastMoneyThrottleKey(request.url().host(), SEPARATE_PUSH2_THROTTLE,
+                        SEPARATE_DATACENTER_THROTTLE) : null;
 
         for (int attempt = 1; attempt <= policy.maxAttempts(); attempt++) {
             deadline.remainingNanos();
             permit.checkActive();
-            throttle(url, eastMoneyRequest, deadlineNanos);
+            throttle(url, eastMoneyKey, deadlineNanos);
             // Another caller may have opened the circuit or started a cooldown while we waited.
             permit.checkActive();
             Duration remaining = remaining(deadlineNanos, url);
@@ -442,21 +449,23 @@ public final class HttpUtils {
         }
     }
 
-    private static void throttle(
-            String url,
-            boolean eastMoneyRequest,
-            long deadlineNanos) throws IOException {
-        if (eastMoneyRequest) {
-            throttleEastMoney(deadlineNanos);
-        } else {
-            RateLimiter.throttleUntil(url, deadlineNanos);
-        }
+    static String eastMoneyThrottleKey(String host, boolean separatePush2, boolean separateDatacenter) {
+        if (separatePush2 && "push2.eastmoney.com".equals(host)) return host;
+        if (separateDatacenter && "datacenter.eastmoney.com".equals(host)) return host;
+        return "eastmoney.com";
     }
 
-    private static void throttleEastMoney(long deadlineNanos) throws IOException {
+    private static void throttle(String url, String eastMoneyKey, long deadlineNanos) throws IOException {
+        if (eastMoneyKey == null) {
+            RateLimiter.throttleUntil(url, deadlineNanos);
+            return;
+        }
         long intervalMs = Math.max(0L, Math.min(60_000L, EASTMONEY_MIN_INTERVAL_MS))
                 + ThreadLocalRandom.current().nextLong(100L, 501L);
-        RateLimiter.acquire("eastmoney.com", TimeUnit.MILLISECONDS.toNanos(intervalMs), deadlineNanos);
+        long startedAt = System.nanoTime();
+        RateLimiter.acquire(eastMoneyKey, TimeUnit.MILLISECONDS.toNanos(intervalMs), deadlineNanos);
+        log.debug("crawler_eastmoney_throttle group={} waitMs={}", eastMoneyKey,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
     }
 
     private static void checkCooldown(String provider) throws ProviderRateLimitException {
