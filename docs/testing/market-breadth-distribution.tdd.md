@@ -20,6 +20,7 @@
 | 保证 | 测试 |
 |---|---|
 | 单次刷新只请求涨跌分布和 `clist?pz=1` 两个接口 | `fetchesOnlyDistributionAndTotalThenBuildsVersionTwoSnapshot` |
+| 主节点成功不重试，断流或 502 时仅在原预算内切换，风控和超时不切换 | `MarketTotalRetryTest` |
 | 正确统计涨、跌、平盘、停牌、涨跌停和保守的极端分布 | `fetchesOnlyDistributionAndTotalThenBuildsVersionTwoSnapshot` |
 | 缺少 `fenbu`、非法桶、负数、重复桶、非整数和过期 `qdate` 均失败 | `rejectsInvalidDistributionResponses` |
 | 总数必须在 1000～10000，且不能小于活跃数 | `rejectsTotalOutsideExpectedRange`、`rejectsActiveCountGreaterThanTotalCount` |
@@ -29,7 +30,8 @@
 ## 实现备注
 
 - 分布来源为 `push2ex.eastmoney.com/getTopicZDFenBu`。
-- `push2.eastmoney.com` 在真实测试中出现提前断流，总数请求改用同接口的 `push2delay.eastmoney.com` 节点。
+- 总数默认请求 `push2delay.eastmoney.com`。发生断流或 HTTP 5xx 时，原有第二次尝试改用 `push2.eastmoney.com`，查询条件不变。成功时不探测备用节点。
+- 两次尝试共用总数请求原有的 15 秒预算和同一次熔断计数，按实际主机选择限流组。遇到 4xx、风控、预算耗尽或取消时不再请求。线上可通过 `crawler_market_total_retry` 观察切换，联网测试单独输出广度耗时。
 - 市场广度主请求不抓取涨跌停池，也不回退到分页抓取。调用方可独立调用 `getLimitPools(tradeDate)` 获取同日两池的完整名单、封单金额（元）和连续封板天数。任一侧响应异常、日期不符或明细不全时整组失败。
 
 ## 联网验证口径

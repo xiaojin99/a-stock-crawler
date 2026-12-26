@@ -9,7 +9,6 @@ import com.stock.crawler.model.TradingCalendarDay;
 import com.stock.crawler.model.TradingCalendarSnapshot;
 import com.stock.crawler.model.TradingDayStatus;
 import com.stock.crawler.util.CrawlerRequestPolicy;
-import com.stock.crawler.util.HttpUtils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -96,6 +95,7 @@ class MarketBreadthServiceIntegrationTest {
         MarketBreadthSnapshot snapshot = result.getData();
         int total = snapshot.getActiveCount() + snapshot.getSuspendedCount();
         assertTrue(total >= 1000 && total <= 10000, "unexpected total: " + total);
+        System.out.printf("market_breadth date=%s total=%d elapsedMs=%d%n", tradeDate, total, elapsed);
 
         JsonNode buckets = data.path("fenbu");
         assertEquals(bucketCount(buckets, "11"), snapshot.getLimitUpCount());
@@ -111,9 +111,9 @@ class MarketBreadthServiceIntegrationTest {
     }
 
     private String fetch(String url, Map<String, String> headers, CrawlerRequestPolicy policy) throws IOException {
-        if (!url.contains("getTopicZDFenBu")) return HttpUtils.getEastMoney(url, headers, policy);
+        if (!url.contains("getTopicZDFenBu")) return MarketBreadthService.fetchEastMoney(url, headers, policy);
         // 两次校验必须使用同一份分布，避免请求期间行情刷新。
-        if (distribution == null) distribution = HttpUtils.getEastMoney(url, headers, policy);
+        if (distribution == null) distribution = MarketBreadthService.fetchEastMoney(url, headers, policy);
         return distribution;
     }
 

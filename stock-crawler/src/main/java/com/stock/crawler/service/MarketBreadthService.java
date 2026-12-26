@@ -57,7 +57,15 @@ public class MarketBreadthService {
     private final ObjectMapper objectMapper;
 
     public MarketBreadthService() {
-        this(HttpUtils::getEastMoney, Clock.systemUTC());
+        this(MarketBreadthService::fetchEastMoney, Clock.systemUTC());
+    }
+
+    static String fetchEastMoney(String url, Map<String, String> headers, CrawlerRequestPolicy policy)
+            throws IOException {
+        if (TOTAL_URL.equals(url)) {
+            return HttpUtils.getEastMoneyMarketTotal(url, policy);
+        }
+        return HttpUtils.getEastMoney(url, headers, policy);
     }
 
     MarketBreadthService(HttpGetter httpGetter, Clock clock) {

@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 import okhttp3.FormBody;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -105,6 +106,29 @@ public final class HttpUtils {
                 .header("Referer", "https://quote.eastmoney.com/");
         addHeaders(builder, headers);
         return new String(executeBytes(builder.build(), url, policy), StandardCharsets.UTF_8);
+    }
+
+    /** Only the public market total uses a second host. Never forward caller-provided headers. */
+    public static String getEastMoneyMarketTotal(String url, CrawlerRequestPolicy policy) throws IOException {
+        Request primary = marketTotalRequest(url);
+        HttpUrl target = primary.url();
+        if (!target.isHttps() || !target.host().equals("push2delay.eastmoney.com") || target.port() != 443
+                || !target.encodedPath().equals("/api/qt/clist/get") || !"1".equals(target.queryParameter("pz"))
+                || !target.username().isEmpty() || !target.password().isEmpty()) {
+            throw new IllegalArgumentException("Unexpected EastMoney market total URL");
+        }
+        return getMarketTotal(primary, "push2.eastmoney.com", policy);
+    }
+
+    static Request marketTotalRequest(String url) {
+        return defaultGetBuilder(url)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Referer", "https://quote.eastmoney.com/center/gridlist.html")
+                .build();
+    }
+
+    static String getMarketTotal(Request primary, String retryHost, CrawlerRequestPolicy policy) throws IOException {
+        return new String(executeBytes(primary, primary.url().toString(), policy, retryHost), StandardCharsets.UTF_8);
     }
 
     /** Executes a GET and decodes the response with the requested charset. */
@@ -239,10 +263,15 @@ public final class HttpUtils {
             Request request,
             String url,
             CrawlerRequestPolicy policy) throws IOException {
+        return executeBytes(request, url, policy, null);
+    }
+
+    private static byte[] executeBytes(
+            Request request, String url, CrawlerRequestPolicy policy, String retryHost) throws IOException {
         CircuitState permit = acquireCircuitPermit(providerKey(url));
         CircuitOutcome outcome = CircuitOutcome.CANCELLED;
         try {
-            byte[] body = executeBytesWithRetries(request, url, policy, permit);
+            byte[] body = executeBytesWithRetries(request, url, policy, permit, retryHost);
             outcome = CircuitOutcome.SUCCESS;
             return body;
         } catch (ProviderRateLimitException | NonRetryableHttpException exception) {
@@ -260,23 +289,31 @@ public final class HttpUtils {
             Request request,
             String url,
             CrawlerRequestPolicy policy,
-            CircuitState permit) throws IOException {
+            CircuitState permit,
+            String retryHost) throws IOException {
         RequestDeadline deadline = policy.deadline() == null
                 ? RequestDeadline.after(policy.callDeadline()) : policy.deadline().limit(policy.callDeadline());
         long deadlineNanos = deadline.expiresAtNanos();
         ProviderCallFailureException lastException = null;
-        // Split only the spacing between requests. Cooldown and circuit state stay provider-wide.
-        String eastMoneyKey = "eastmoney".equals(permit.provider)
-                ? eastMoneyThrottleKey(request.url().host(), SEPARATE_PUSH2_THROTTLE,
-                        SEPARATE_DATACENTER_THROTTLE) : null;
 
         for (int attempt = 1; attempt <= policy.maxAttempts(); attempt++) {
             deadline.remainingNanos();
             permit.checkActive();
+            // Only change the host of an already admitted retry. Keep the same deadline and circuit.
+            if (attempt == 2 && retryHost != null) {
+                request = request.newBuilder().url(request.url().newBuilder().host(retryHost).build()).build();
+                url = request.url().toString();
+            }
+            String eastMoneyKey = "eastmoney".equals(permit.provider)
+                    ? eastMoneyThrottleKey(request.url().host(), SEPARATE_PUSH2_THROTTLE,
+                            SEPARATE_DATACENTER_THROTTLE) : null;
             throttle(url, eastMoneyKey, deadlineNanos);
             // Another caller may have opened the circuit or started a cooldown while we waited.
             permit.checkActive();
             Duration remaining = remaining(deadlineNanos, url);
+            if (attempt == 2 && retryHost != null) {
+                log.info("crawler_market_total_retry host={}", retryHost);
+            }
             try {
                 Call call = clientFor(policy, remaining, deadline, permit).newCall(request);
                 HttpReply response = executeAttempt(call, deadline);
