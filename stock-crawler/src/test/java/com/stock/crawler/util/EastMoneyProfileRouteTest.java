@@ -1,0 +1,130 @@
+package com.stock.crawler.util;
+
+import com.stock.crawler.exception.ProviderCircuitOpenException;
+import com.stock.crawler.exception.ProviderRateLimitException;
+import com.stock.crawler.exception.RequestBudgetExceededException;
+import okhttp3.HttpUrl;
+import okhttp3.Request;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.SocketPolicy;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class EastMoneyProfileRouteTest {
+    private static final String BASE = "https://push2.eastmoney.com/api/qt/";
+    private static final String STOCK = BASE + "stock/get?secid=1.600519&fields=f116,f162,f167,f168";
+    private static final String CONCEPT = BASE + "slist/get?secid=0.000001&fields=f12%2Cf14%2Cf3%2Cf128";
+    private static final Map<String, String> HEADERS = Map.of("Referer", "https://quote.eastmoney.com/");
+    private static final CrawlerRequestPolicy POLICY = CrawlerRequestPolicy.interactive();
+    private final AtomicLong now = new AtomicLong();
+    private final EastMoneyProfileRoute route = new EastMoneyProfileRoute(now::get);
+    private final Request primary = new Request.Builder().url(CONCEPT).header("Referer", HEADERS.get("Referer")).build();
+
+    @AfterEach
+    void reset() {
+        HttpUtils.resetProviderStateForTest(System::currentTimeMillis);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void transportFailureOnlyChangesFutureCallsAndHostRecovers(boolean disconnect) throws IOException {
+        var calls = new ArrayList<Request>();
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(disconnect
+                    ? new MockResponse().setBody("partial").setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                    : new MockResponse().setResponseCode(502));
+            server.start();
+            assertThrows(IOException.class, () -> route.fetch(primary, request -> {
+                calls.add(request);
+                return HttpUtils.get(server.url("/fault").toString(), null, POLICY);
+            }));
+            assertEquals(1, server.getRequestCount());
+        }
+        assertEquals(List.of(primary), calls);
+        EastMoneyProfileRoute.Fetcher fetch = request -> {
+            calls.add(request);
+            return request.url().host();
+        };
+        assertEquals("82.push2.eastmoney.com", route.fetch(primary, fetch));
+        assertEquals(primary.url().encodedQuery(), calls.get(1).url().encodedQuery());
+        assertEquals(primary.url().encodedPath(), calls.get(1).url().encodedPath());
+        assertEquals(primary.headers(), calls.get(1).headers());
+        now.set(Duration.ofMinutes(5).toNanos());
+        assertEquals("push2.eastmoney.com", route.fetch(primary, fetch));
+        assertEquals(3, calls.size());
+    }
+
+    @Test
+    void failedBackupDoesNotLoopOrExtendTheWindow() throws IOException {
+        var hosts = new ArrayList<String>();
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.start();
+            for (int i = 0; i < 2; i++) {
+                assertThrows(IOException.class, () -> route.fetch(primary, request -> {
+                    hosts.add(request.url().host());
+                    return HttpUtils.get(server.url("/fault").toString(), null, POLICY);
+                }));
+            }
+            assertEquals(2, server.getRequestCount());
+        }
+        assertEquals(List.of("push2.eastmoney.com", "82.push2.eastmoney.com"), hosts);
+        assertEquals("push2.eastmoney.com", route.fetch(primary, r -> r.url().host()));
+    }
+
+    @Test
+    void neverSwitchesOnRejectionCancellationOrBudgetExhaustion() throws IOException {
+        for (IOException failure : List.of(new ProviderRateLimitException("eastmoney", Duration.ofMinutes(5)),
+                new ProviderCircuitOpenException("eastmoney", Duration.ofSeconds(60)),
+                new RequestBudgetExceededException("budget"), new InterruptedIOException("cancelled"),
+                new IOException("not a retryable HTTP failure"))) {
+            assertSame(failure, assertThrows(IOException.class,
+                    () -> route.fetch(primary, r -> { throw failure; })));
+            assertEquals(primary.url().host(), route.fetch(primary, r -> r.url().host()));
+        }
+    }
+
+    @Test
+    void restrictsRoutesToPublicProfileQueriesAndKeepsEndpointsIndependent() {
+        var stock = EastMoneyProfileRoute.forRequest(HttpUrl.get(STOCK), HEADERS, POLICY);
+        var concept = EastMoneyProfileRoute.forRequest(HttpUrl.get(CONCEPT), HEADERS, POLICY);
+        assertNotNull(stock);
+        assertNotNull(concept);
+        assertNotSame(stock, concept);
+        assertSame(stock, EastMoneyProfileRoute.forRequest(HttpUrl.get(BASE +
+                "stock/get?fltt=2&invt=2&fields=f57%2Cf58%2Cf84%2Cf85%2Cf127%2Cf116%2Cf117%2Cf189%2Cf43&secid=0.000001"),
+                Map.of("Referer", HEADERS.get("Referer"), "Origin", "https://quote.eastmoney.com"), POLICY));
+        assertNull(EastMoneyProfileRoute.forRequest(HttpUrl.get(STOCK), HEADERS, CrawlerRequestPolicy.backgroundNews()));
+        assertNull(EastMoneyProfileRoute.forRequest(HttpUrl.get(STOCK), Map.of("X-Custom", "test"), POLICY));
+        for (String url : List.of(STOCK.replace("1.600519", "116.00700"), STOCK.replace("1.600519", "1.000001"),
+                STOCK.replace("push2.", "other.push2."), STOCK.replace("https:", "http:"), STOCK + "&extra=x",
+                STOCK.replace("stock/get", "stock/fflow/kline/get"), STOCK.replace("stock/get", "ulist.np/get"),
+                STOCK + "&secid=0.000001", STOCK + "&fltt=", STOCK + "&po=invalid",
+                STOCK.substring(0, STOCK.indexOf("&fields")), STOCK + ",f1".repeat(50))) {
+            assertNull(EastMoneyProfileRoute.forRequest(HttpUrl.get(url), HEADERS, POLICY));
+        }
+    }
+
+    @Test
+    void bothNodesShareProviderAndRateLimiterInEitherMode() {
+        for (boolean separate : List.of(false, true)) {
+            assertEquals(HttpUtils.eastMoneyThrottleKey(EastMoneyProfileRoute.PRIMARY, separate, true),
+                    HttpUtils.eastMoneyThrottleKey(EastMoneyProfileRoute.BACKUP, separate, true));
+        }
+        assertEquals("eastmoney", HttpUtils.providerKeyForTest("https://82.push2.eastmoney.com/api/qt/slist/get"));
+    }
+}

@@ -105,10 +105,16 @@ public final class HttpUtils {
                 .header("Accept", "application/json, text/plain, */*")
                 .header("Referer", "https://quote.eastmoney.com/");
         addHeaders(builder, headers);
-        return new String(executeBytes(builder.build(), url, policy), StandardCharsets.UTF_8);
+        Request request = builder.build();
+        var route = EastMoneyProfileRoute.forRequest(request.url(), headers, policy);
+        if (route != null) {
+            return route.fetch(request, selected -> new String(
+                    executeBytes(selected, selected.url().toString(), policy), StandardCharsets.UTF_8));
+        }
+        return new String(executeBytes(request, url, policy), StandardCharsets.UTF_8);
     }
 
-    /** Only the public market total uses a second host. Never forward caller-provided headers. */
+    /** Only market totals may switch hosts within a single call. Accept no caller-provided headers. */
     public static String getEastMoneyMarketTotal(String url, CrawlerRequestPolicy policy) throws IOException {
         Request primary = marketTotalRequest(url);
         HttpUrl target = primary.url();
@@ -231,6 +237,7 @@ public final class HttpUtils {
         COOLDOWN_UNTIL_MS.clear();
         CIRCUIT_STATES.clear();
         RateLimiter.resetForTest();
+        EastMoneyProfileRoute.resetForTest();
         currentTimeMs = timeSupplier;
     }
 
@@ -487,7 +494,8 @@ public final class HttpUtils {
     }
 
     static String eastMoneyThrottleKey(String host, boolean separatePush2, boolean separateDatacenter) {
-        if (separatePush2 && "push2.eastmoney.com".equals(host)) return host;
+        if (separatePush2 && (EastMoneyProfileRoute.PRIMARY.equals(host)
+                || EastMoneyProfileRoute.BACKUP.equals(host))) return EastMoneyProfileRoute.PRIMARY;
         if (separateDatacenter && "datacenter.eastmoney.com".equals(host)) return host;
         return "eastmoney.com";
     }
@@ -631,7 +639,7 @@ public final class HttpUtils {
         }
     }
 
-    private static final class ProviderCallFailureException extends IOException {
+    static final class ProviderCallFailureException extends IOException {
 
         private ProviderCallFailureException(String message) {
             super(message);
