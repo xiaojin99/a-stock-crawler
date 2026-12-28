@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 从东方财富涨跌分布与全市场总数接口聚合 A 股市场广度。
@@ -52,6 +53,15 @@ public class MarketBreadthService {
                     + "&Pageindex=0&pagesize=1000&sort=%s&date=%s";
 
     private static final String POOL_SOURCE = "eastmoney-limit-pools";
+    private static final Duration TOTAL_TTL = Duration.ofMinutes(5);
+    private record VerifiedTotal(int count, LocalDate date, Instant fetchedAt) {
+        boolean usable(Instant now, LocalDate quoteDate, long active) {
+            return date.equals(quoteDate) && count >= active && !now.isBefore(fetchedAt)
+                    && now.isBefore(fetchedAt.plus(TOTAL_TTL));
+        }
+    }
+
+    private final AtomicReference<VerifiedTotal> lastTotal = new AtomicReference<>();
     private final HttpGetter httpGetter;
     private final Clock clock;
     private final ObjectMapper objectMapper;
@@ -77,7 +87,7 @@ public class MarketBreadthService {
     public DataResult<MarketBreadthSnapshot> getMarketBreadth() {
         long startedAt = System.nanoTime();
         try {
-            return DataResult.success(fetchAndAggregate(), SOURCE, elapsedMs(startedAt));
+            return fetchAndAggregate(startedAt);
         } catch (IOException | RuntimeException ex) {
             return DataResult.failure(SOURCE, ex.getMessage(), elapsedMs(startedAt));
         }
@@ -135,26 +145,36 @@ public class MarketBreadthService {
         return value.intValue();
     }
 
-    private MarketBreadthSnapshot fetchAndAggregate() throws IOException {
-        Map<Integer, Integer> buckets = fetchDistribution();
+    private DataResult<MarketBreadthSnapshot> fetchAndAggregate(long startedAt) throws IOException {
+        LocalDate date = clock.instant().atZone(MARKET_ZONE).toLocalDate();
+        Map<Integer, Integer> buckets = fetchDistribution(date);
         long activeCount = buckets.values().stream().mapToLong(Integer::longValue).sum();
         if (activeCount <= 0) {
             throw new IOException("EastMoney market breadth distribution has no active securities");
         }
 
-        int totalCount = fetchTotalCount();
+        // 仅复用同一个交易日内已校验的股票总数，实时分布、涨跌停和停牌数每次重算。
+        VerifiedTotal cached = lastTotal.get();
+        boolean reuse = cached != null && cached.usable(clock.instant(), date, activeCount);
+        if (!reuse && cached != null) lastTotal.compareAndSet(cached, null);
+        int totalCount = reuse ? cached.count() : fetchTotalCount();
         if (activeCount > totalCount) {
             throw new IOException(
                     "EastMoney market breadth active count " + activeCount
                             + " exceeds data.total " + totalCount);
         }
 
+        Instant asOf = clock.instant();
+        if (!date.equals(asOf.atZone(MARKET_ZONE).toLocalDate())) {
+            throw new IOException("EastMoney market breadth crossed Shanghai midnight");
+        }
+        if (!reuse) lastTotal.compareAndSet(null, new VerifiedTotal(totalCount, date, asOf));
         int riseCount = sumBuckets(buckets, 1, MAX_BUCKET);
         int fallCount = sumBuckets(buckets, MIN_BUCKET, -1);
         int flatCount = buckets.getOrDefault(0, 0);
-        return new MarketBreadthSnapshot(
+        var snapshot = new MarketBreadthSnapshot(
                 SCHEMA_VERSION,
-                Instant.now(clock),
+                asOf,
                 riseCount,
                 fallCount,
                 flatCount,
@@ -164,15 +184,16 @@ public class MarketBreadthService {
                 sumBuckets(buckets, STRONG_BUCKET, MAX_BUCKET),
                 sumBuckets(buckets, MIN_BUCKET, -STRONG_BUCKET),
                 null);
+        return DataResult.success(snapshot, reuse ? SOURCE + "+cached-total" : SOURCE, elapsedMs(startedAt));
     }
 
-    private Map<Integer, Integer> fetchDistribution() throws IOException {
+    private Map<Integer, Integer> fetchDistribution(LocalDate date) throws IOException {
         String response = httpGetter.get(
                 DISTRIBUTION_URL, REQUEST_HEADERS, CrawlerRequestPolicy.backgroundNews());
         JsonNode root = objectMapper.readTree(response);
         validateSuccessResponse(root, "distribution");
         JsonNode data = root.path("data");
-        validateQuoteDate(data.get("qdate"));
+        validateQuoteDate(data.get("qdate"), date);
 
         JsonNode distribution = data.get("fenbu");
         if (distribution == null || !distribution.isArray()) {
@@ -229,7 +250,7 @@ public class MarketBreadthService {
         }
     }
 
-    private void validateQuoteDate(JsonNode quoteDate) throws IOException {
+    private void validateQuoteDate(JsonNode quoteDate, LocalDate expectedDate) throws IOException {
         if (quoteDate == null || !quoteDate.isIntegralNumber()) {
             throw new IOException(
                     "EastMoney market breadth distribution response does not contain integer qdate");
@@ -241,7 +262,6 @@ public class MarketBreadthService {
         } catch (DateTimeParseException ex) {
             throw new IOException("EastMoney market breadth qdate is invalid", ex);
         }
-        LocalDate expectedDate = Instant.now(clock).atZone(MARKET_ZONE).toLocalDate();
         if (!actualDate.equals(expectedDate)) {
             throw new IOException(
                     "EastMoney market breadth qdate " + actualDate

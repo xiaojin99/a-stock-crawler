@@ -12,6 +12,7 @@ import com.stock.crawler.util.CrawlerRequestPolicy;
 import com.stock.crawler.util.HttpUtils;
 import com.stock.crawler.util.NewsArticleUrl;
 import com.stock.crawler.util.ParseUtils;
+import com.stock.crawler.util.RequestDeadline;
 import com.stock.crawler.util.StockCodeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,15 +21,19 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 /**
  * 个股分析素材服务。
@@ -48,12 +53,26 @@ public class StockIntelligenceService {
     private static final String EASTMONEY_STOCK_NEWS_URL = "https://search-api-web.eastmoney.com/search/jsonp";
     private static final String EASTMONEY_GLOBAL_NEWS_URL = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList";
     private static final String EASTMONEY_STOCK_INFO_URL = "https://push2.eastmoney.com/api/qt/stock/get";
+    private static final String SURVEY_URL =
+            "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code=";
+    private static final Duration PROFILE_COOLDOWN = Duration.ofMinutes(1);
     private static final String CNINFO_STOCK_MAP_URL = "http://www.cninfo.com.cn/new/data/szse_stock.json";
     private static final String CNINFO_ANNOUNCEMENT_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query";
     private static final ZoneId CHINA_ZONE = ZoneId.of("Asia/Shanghai");
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private volatile Map<String, String> cninfoOrgIdMap = Map.of();
+
+    private final LongSupplier nanoTime;
+    private volatile Long surveyUntil;
+
+    public StockIntelligenceService() {
+        this(System::nanoTime);
+    }
+
+    StockIntelligenceService(LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
+    }
 
     /**
      * 个股所属行业/概念/地域板块。
@@ -225,31 +244,80 @@ public class StockIntelligenceService {
     }
 
     /**
-     * 东财个股基本面信息。
+     * 仅个股资料补查使用公司概况兜底。此时仅返回静态字段，价格、市值及股本由已有行情补齐。
      */
     public StockBasicInfo getStockBasicInfo(String stockCode) throws IOException {
         String code = normalizeCode(stockCode);
+        var interactive = CrawlerRequestPolicy.interactive();
+        var policy = interactive.withDeadline(RequestDeadline.after(interactive.callDeadline()));
+        boolean supported = code.startsWith("6") || code.startsWith("00") || code.startsWith("30");
+        Long until = surveyUntil;
+        if (!supported || until == null || nanoTime.getAsLong() - until >= 0) {
+            try {
+                return getPush2StockBasicInfo(code, policy);
+            } catch (HttpUtils.ProviderCallFailureException failure) {
+                if (!supported || Thread.currentThread().isInterrupted()) throw failure;
+                if (failure instanceof HttpUtils.StockInfoNodesUnavailableException) {
+                    surveyUntil = nanoTime.getAsLong() + PROFILE_COOLDOWN.toNanos();
+                    log.warn("crawler_profile_nodes_unavailable fallback=company-survey cooldownSeconds={}",
+                            PROFILE_COOLDOWN.toSeconds());
+                }
+            }
+        }
+        policy.deadline().remainingNanos();
+        String symbol = (marketCode(code) == 1 ? "SH" : "SZ") + code;
+        String body = HttpUtils.getEastMoney(SURVEY_URL + symbol,
+                Map.of("Referer", "https://emweb.securities.eastmoney.com/"), policy);
+        return parseCompanySurvey(code, body);
+    }
+
+    private StockBasicInfo parseCompanySurvey(String code, String body) throws IOException {
+        JsonNode root = objectMapper.readTree(body);
+        JsonNode company = root.path("jbzl").path(0);
+        JsonNode issuance = root.path("fxxg").path(0);
+        String security = code + (marketCode(code) == 1 ? ".SH" : ".SZ");
+        String name = text(company, "SECURITY_NAME_ABBR");
+        String industry = text(company, "EM2016");
+        String date = text(issuance, "LISTING_DATE");
+        if (!security.equals(text(company, "SECUCODE")) || !security.equals(text(issuance, "SECUCODE"))
+                || name.isBlank() || industry.isBlank() || industry.equals("-")) {
+            throw new IOException("Invalid EastMoney company survey");
+        }
+        StockBasicInfo info = new StockBasicInfo();
+        info.setCode(code);
+        info.setName(name);
+        info.setIndustry(industry);
+        try {
+            info.setListDate(LocalDate.parse(date.split(" ", 2)[0]).toString());
+        } catch (DateTimeParseException ex) {
+            throw new IOException("Invalid EastMoney listing date", ex);
+        }
+        log.info("crawler_profile_recovered source=company-survey fields=name,industry,listDate");
+        return info;
+    }
+
+    StockBasicInfo getPush2StockBasicInfo(String code, CrawlerRequestPolicy policy) throws IOException {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("fltt", "2");
         params.put("invt", "2");
         params.put("fields", "f57,f58,f84,f85,f127,f116,f117,f189,f43");
         params.put("secid", marketCode(code) + "." + code);
 
-        String json = HttpUtils.getEastMoney(
-                EASTMONEY_STOCK_INFO_URL + "?" + buildQuery(params),
-                quoteHeaders(),
-                CrawlerRequestPolicy.interactive());
+        String json = HttpUtils.getEastMoneyStockInfo(EASTMONEY_STOCK_INFO_URL + "?" + buildQuery(params), policy);
         JsonNode data = objectMapper.readTree(json).path("data");
+        if (!code.equals(text(data, "f57")) || text(data, "f58").isBlank()) {
+            throw new IOException("Invalid EastMoney stock profile");
+        }
         StockBasicInfo info = new StockBasicInfo();
-        info.setCode(text(data, "f57"));
+        info.setCode(code);
         info.setName(text(data, "f58"));
         info.setIndustry(text(data, "f127"));
-        info.setTotalShares(ParseUtils.parseBigDecimal(text(data, "f84", "0")));
-        info.setFloatShares(ParseUtils.parseBigDecimal(text(data, "f85", "0")));
-        info.setMarketCap(ParseUtils.parseBigDecimal(text(data, "f116", "0")));
-        info.setFloatMarketCap(ParseUtils.parseBigDecimal(text(data, "f117", "0")));
+        info.setTotalShares(ParseUtils.parseNullableBigDecimal(text(data, "f84")));
+        info.setFloatShares(ParseUtils.parseNullableBigDecimal(text(data, "f85")));
+        info.setMarketCap(ParseUtils.parseNullableBigDecimal(text(data, "f116")));
+        info.setFloatMarketCap(ParseUtils.parseNullableBigDecimal(text(data, "f117")));
         info.setListDate(formatListDate(text(data, "f189")));
-        info.setPrice(ParseUtils.parseBigDecimal(text(data, "f43", "0")));
+        info.setPrice(ParseUtils.parseNullableBigDecimal(text(data, "f43")));
         return info;
     }
 

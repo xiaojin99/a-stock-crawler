@@ -37,6 +37,8 @@ public class TencentDataSource implements MarketDataSource {
     /** 金额单位换算：腾讯金额字段返回万元/亿元，统一转换为元 */
     private static final BigDecimal WAN_TO_YUAN = new BigDecimal("10000");
     private static final BigDecimal YI_TO_YUAN = new BigDecimal("100000000");
+    // 市值精度为 0.01 亿元，允许半个最小单位的舍入误差。
+    private static final BigDecimal CAP_ROUNDING_YUAN = new BigDecimal("500000");
     private static final long SHARES_PER_LOT = 100L;
 
     /**
@@ -116,7 +118,7 @@ public class TencentDataSource implements MarketDataSource {
             volume = Math.multiplyExact(volume, SHARES_PER_LOT);
         }
         BigDecimal amount = parseOptionalBigDecimal(fields, 57, WAN_TO_YUAN);
-        return StockQuote.builder()
+        StockQuote quote = StockQuote.builder()
                 .code(code)
                 .name(fields[1])
                 .price(ParseUtils.parseRequiredBigDecimal(fields[3]))
@@ -137,6 +139,37 @@ public class TencentDataSource implements MarketDataSource {
                 .source(getName())
                 .time(LocalDateTime.parse(fields[30], QUOTE_TIME))
                 .build();
+        readCapital(quote, fields);
+        return quote;
+    }
+
+    private void readCapital(StockQuote quote, String[] fields) {
+        String code = quote.getCode();
+        if (!code.startsWith("sh6") && !code.startsWith("sz00") && !code.startsWith("sz30")) return;
+        BigDecimal floatCap = parseOptionalBigDecimal(fields, 44, YI_TO_YUAN);
+        BigDecimal cap = quote.getMarketCap();
+        if (floatCap == null || floatCap.signum() <= 0 || (cap != null && floatCap.compareTo(cap) > 0)) return;
+        quote.setFloatMarketCap(floatCap);
+        // 旧版或字段位置变化时保留行情，不从四舍五入后的市值反推股本。
+        if (fields.length <= 73 || cap == null || cap.signum() <= 0) return;
+        BigDecimal floating = shares(fields[72]);
+        BigDecimal total = shares(fields[73]);
+        if (floating == null || total == null || floating.compareTo(total) > 0) return;
+        BigDecimal price = quote.getPrice();
+        if (price.multiply(floating).subtract(floatCap).abs().compareTo(CAP_ROUNDING_YUAN) <= 0
+                && price.multiply(total).subtract(cap).abs().compareTo(CAP_ROUNDING_YUAN) <= 0) {
+            quote.setFloatShares(floating);
+            quote.setTotalShares(total);
+        }
+    }
+
+    private static BigDecimal shares(String value) {
+        if (value.isEmpty() || value.length() > 13) return null;
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) < '0' || value.charAt(i) > '9') return null;
+        }
+        BigDecimal result = new BigDecimal(value);
+        return result.signum() > 0 ? result : null;
     }
 
     private BigDecimal parseOptionalBigDecimal(String[] fields, int index, BigDecimal multiplier) {

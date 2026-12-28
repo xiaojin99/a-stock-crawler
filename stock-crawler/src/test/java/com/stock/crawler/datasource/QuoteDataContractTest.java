@@ -3,6 +3,7 @@ package com.stock.crawler.datasource;
 import com.stock.crawler.exception.MarketDataAccessException;
 import com.stock.crawler.exception.ProviderRateLimitException;
 import com.stock.crawler.model.StockQuote;
+import com.stock.crawler.service.DefaultAStockDataClient;
 import com.stock.crawler.service.StockMarketService;
 import com.stock.crawler.service.TechnicalIndicatorService;
 import org.junit.jupiter.api.DisplayName;
@@ -13,6 +14,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -228,6 +230,66 @@ class QuoteDataContractTest {
                 (url, headers, policy) -> "var hq_str_sh600519=\"" + String.join(",", fields) + "\";");
 
         assertTrue(dataSource.getRealTimeQuotes(List.of("sh600519")).isEmpty());
+    }
+
+    private DefaultAStockDataClient basicClient(MarketDataSource... sources) {
+        var technical = new TechnicalIndicatorService();
+        return new DefaultAStockDataClient(new StockMarketService(List.of(sources), technical),
+                technical, null, null, null);
+    }
+
+    @Test
+    void basicInfoReusesValidatedTencentCapitalFromTheQuoteCache() {
+        String[] row = Arrays.copyOf(tencentFields(), 74);
+        Arrays.fill(row, 47, row.length, "");
+        row[1] = "平安银行";
+        row[2] = "000001";
+        row[3] = "12.06";
+        row[44] = "2340.33";
+        row[45] = "2340.35";
+        row[72] = "19405684991";
+        row[73] = "19405918198";
+        var calls = new AtomicInteger();
+        var client = basicClient(new TencentDataSource((url, policy) -> {
+            calls.incrementAndGet();
+            return "v_sz000001=\"" + String.join("~", row) + "\";";
+        }));
+        assertTrue(client.getQuote("000001").isSuccess());
+        var info = client.getStockBasicInfo("000001").getData();
+        assertEquals(1, calls.get());
+        assertEquals(new BigDecimal("19405684991"), info.getFloatShares());
+        assertEquals(new BigDecimal("19405918198"), info.getTotalShares());
+        assertEquals(0, new BigDecimal("234033000000").compareTo(info.getFloatMarketCap()));
+        assertNull(info.getListDate());
+    }
+
+    @Test
+    void malformedOrShiftedTencentTailNeverInvalidatesPriceOrInventsShares() {
+        for (String shares : List.of("", "-", "1.2", "1", "4000000000", "1e999")) {
+            String[] row = Arrays.copyOf(tencentFields(), 74);
+            Arrays.fill(row, 47, row.length, "");
+            row[44] = "12711.00";
+            row[45] = "25422.00";
+            row[72] = shares;
+            row[73] = "2000000000";
+            var info = basicClient(new TencentDataSource((url, policy) ->
+                    "v_sh600519=\"" + String.join("~", row) + "\";")).getStockBasicInfo("600519").getData();
+            assertEquals(new BigDecimal("1271.10"), info.getPrice());
+            assertNull(info.getFloatShares());
+            assertNull(info.getTotalShares());
+        }
+    }
+
+    @Test
+    void missingTencentRowUsesSinaWithoutMislabelingOrInventingCapital() {
+        var client = basicClient(new TencentDataSource((url, policy) -> "v_sh600519=\"\";"),
+                new SinaDataSource((url, headers, policy) ->
+                        "var hq_str_sh600519=\"" + String.join(",", sinaFields()) + "\";"));
+        var info = client.getStockBasicInfo("600519");
+        assertTrue(info.isSuccess());
+        assertEquals("stock-info:sina-fallback", info.getSource());
+        assertNull(info.getData().getTotalShares());
+        assertNull(info.getData().getFloatMarketCap());
     }
 
     private String[] tencentFields() {

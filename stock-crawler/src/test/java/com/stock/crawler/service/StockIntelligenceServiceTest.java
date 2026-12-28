@@ -7,12 +7,21 @@ import com.stock.crawler.util.HttpUtils;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -22,6 +31,91 @@ import static org.mockito.Mockito.mockStatic;
 
 @DisplayName("个股分析素材服务测试")
 class StockIntelligenceServiceTest {
+
+    private static final String SURVEY = """
+            {"jbzl":[{"SECUCODE":"600519.SH","SECURITY_NAME_ABBR":"贵州茅台","EM2016":"食品饮料-饮料-白酒"}],
+             "fxxg":[{"SECUCODE":"600519.SH","LISTING_DATE":"2001-08-27 00:00:00"}]}
+            """;
+
+    @Test
+    void surveyUsesRemainingDeadlineThenReturnsToQuoteNodesAfterOneMinute() throws IOException {
+        AtomicLong time = new AtomicLong();
+        var service = new StockIntelligenceService(time::get);
+        var original = new AtomicReference<CrawlerRequestPolicy>();
+        var fallback = new AtomicReference<CrawlerRequestPolicy>();
+        try (var http = mockStatic(HttpUtils.class)) {
+            http.when(() -> HttpUtils.getEastMoneyStockInfo(contains("stock/get"), any()))
+                    .thenAnswer(call -> {
+                        original.set(call.getArgument(1));
+                        throw org.mockito.Mockito.mock(HttpUtils.StockInfoNodesUnavailableException.class);
+                    })
+                    .thenReturn("""
+                            {"data":{"f57":"600519","f58":"贵州茅台","f84":1250081601}}
+                            """);
+            http.when(() -> HttpUtils.getEastMoney(contains("CompanySurvey/PageAjax?code=SH600519"), anyMap(), any()))
+                    .thenAnswer(call -> {
+                        fallback.set(call.getArgument(2));
+                        return SURVEY;
+                    });
+            var info = service.getStockBasicInfo("sh600519");
+            assertSame(original.get(), fallback.get());
+            assertTrue(fallback.get().deadline().remainingNanos() <= Duration.ofSeconds(5).toNanos());
+            assertEquals("2001-08-27", info.getListDate());
+            assertEquals("食品饮料-饮料-白酒", info.getIndustry());
+            assertNull(info.getPrice());
+            assertNull(info.getTotalShares());
+            time.set(Duration.ofSeconds(59).toNanos());
+            assertNull(service.getStockBasicInfo("600519.SH").getTotalShares());
+            time.set(Duration.ofSeconds(60).toNanos());
+            var recovered = service.getStockBasicInfo("600519");
+            assertEquals(new BigDecimal("1250081601"), recovered.getTotalShares());
+            assertNull(recovered.getFloatShares());
+        }
+    }
+
+    @Test
+    void singleNodeFailureCanUseSurveyWithoutCoolingDownTheBackupNode() throws IOException {
+        try (var http = mockStatic(HttpUtils.class)) {
+            http.when(() -> HttpUtils.getEastMoneyStockInfo(anyString(), any()))
+                    .thenThrow(HttpUtils.ProviderCallFailureException.class)
+                    .thenReturn("""
+                            {"data":{"f57":"600519","f58":"贵州茅台","f84":1250081601}}
+                            """);
+            http.when(() -> HttpUtils.getEastMoney(anyString(), anyMap(), any())).thenReturn(SURVEY);
+            var service = new StockIntelligenceService();
+            assertEquals("2001-08-27", service.getStockBasicInfo("600519").getListDate());
+            assertEquals(new BigDecimal("1250081601"), service.getStockBasicInfo("600519").getTotalShares());
+        }
+    }
+
+    @Test
+    void surveyRejectsMismatchedSecurityMissingRowsAndInvalidListingDate() throws IOException {
+        for (String body : List.of(SURVEY.replace("600519.SH", "600519.SZ"),
+                SURVEY.replace("2001-08-27", "2001-02-30"), "{}", SURVEY.replace("fxxg", "missing"))) {
+            try (var http = mockStatic(HttpUtils.class)) {
+                http.when(() -> HttpUtils.getEastMoneyStockInfo(anyString(), any()))
+                        .thenThrow(HttpUtils.StockInfoNodesUnavailableException.class);
+                http.when(() -> HttpUtils.getEastMoney(anyString(), anyMap(), any())).thenReturn(body);
+                assertThrows(IOException.class, () -> new StockIntelligenceService().getStockBasicInfo("600519"));
+            }
+        }
+    }
+
+    @Test
+    void rejectedCancelledOrInvalidQuotesNeverTriggerSurvey() throws IOException {
+        try (var http = mockStatic(HttpUtils.class)) {
+            http.when(() -> HttpUtils.getEastMoneyStockInfo(anyString(), any()))
+                    .thenThrow(new com.stock.crawler.exception.ProviderRateLimitException("eastmoney", Duration.ofMinutes(1)))
+                    .thenThrow(new InterruptedIOException("cancelled"))
+                    .thenReturn("{\"data\":{\"f57\":\"600000\",\"f58\":\"wrong\"}}");
+            http.when(() -> HttpUtils.getEastMoney(anyString(), anyMap(), any()))
+                    .thenThrow(new AssertionError("Unexpected survey request"));
+            var service = new StockIntelligenceService();
+            for (int i = 0; i < 3; i++) {
+                assertThrows(IOException.class, () -> service.getStockBasicInfo("600519"));
+            }
+        }
+    }
 
     @Test
     void beijingCodeKeepsItsMarketInFundFlowAndAnnouncementFallbacks() throws Exception {

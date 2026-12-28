@@ -8,7 +8,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -98,6 +100,84 @@ class MarketBreadthServiceTest {
 
         assertFalse(result.isSuccess());
         assertTrue(result.getMessage().contains("active count"), result.getMessage());
+    }
+
+    @Test
+    void reusesOnlyValidatedTotalAndRefreshesDistributionEveryTime() {
+        var distributions = new AtomicInteger();
+        var totals = new AtomicInteger();
+        var service = new MarketBreadthService((url, headers, policy) -> {
+            if (url.contains("getTopicZDFenBu")) {
+                return validDistribution().replace("\"1\":6", "\"1\":" + (5 + distributions.incrementAndGet()));
+            }
+            if (totals.incrementAndGet() > 1) throw new IOException("EOF");
+            return "{\"rc\":0,\"data\":{\"total\":1040}}";
+        }, TRADING_DAY_CLOCK);
+        assertEquals(1005, service.getMarketBreadth().getData().getSuspendedCount());
+        var next = service.getMarketBreadth();
+        assertTrue(next.isSuccess());
+        assertEquals(2, distributions.get());
+        assertEquals(1, totals.get());
+        assertEquals(22, next.getData().getRiseCount());
+        assertEquals(1004, next.getData().getSuspendedCount());
+        assertTrue(next.getSource().contains("cached-total"));
+    }
+
+    @Test
+    void neverReusesTotalAfterFiveMinutesOrAcrossShanghaiMidnight() {
+        for (String start : new String[] {"2026-07-13T02:40:00Z", "2026-07-13T15:59:59Z"}) {
+            var now = new java.util.concurrent.atomic.AtomicReference<>(Instant.parse(start));
+            Clock clock = new Clock() {
+                public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+                public Clock withZone(java.time.ZoneId zone) { return Clock.fixed(instant(), zone); }
+                public Instant instant() { return now.get(); }
+            };
+            var totals = new AtomicInteger();
+            var service = new MarketBreadthService((url, headers, policy) -> {
+                if (url.contains("getTopicZDFenBu")) {
+                    return now.get().isBefore(Instant.parse("2026-07-13T16:00:00Z"))
+                            ? validDistribution() : validDistribution().replace("20260713", "20260714");
+                }
+                if (totals.incrementAndGet() > 1) throw new IOException("EOF");
+                return "{\"rc\":0,\"data\":{\"total\":1040}}";
+            }, clock);
+            assertTrue(service.getMarketBreadth().isSuccess());
+            now.updateAndGet(t -> t.plus(start.contains("15:59") ? Duration.ofSeconds(1) : Duration.ofMinutes(5)));
+            assertFalse(service.getMarketBreadth().isSuccess());
+            assertEquals(2, totals.get());
+        }
+    }
+
+    @Test
+    void activeCountAboveCachedTotalForcesRevalidation() {
+        var totals = new AtomicInteger();
+        var service = new MarketBreadthService((url, headers, policy) -> {
+            if (url.contains("getTopicZDFenBu")) {
+                return totals.get() == 0 ? validDistribution() : validDistribution().replace("\"1\":6", "\"1\":1012");
+            }
+            return "{\"rc\":0,\"data\":{\"total\":" + (1039 + totals.incrementAndGet()) + "}}";
+        }, TRADING_DAY_CLOCK);
+        assertTrue(service.getMarketBreadth().isSuccess());
+        assertEquals(0, service.getMarketBreadth().getData().getSuspendedCount());
+        assertEquals(2, totals.get());
+    }
+
+    @Test
+    void invalidatedTotalCannotReappearWhenActiveCountFallsAgain() {
+        var distributions = new AtomicInteger();
+        var totals = new AtomicInteger();
+        var service = new MarketBreadthService((url, headers, policy) -> {
+            if (url.contains("getTopicZDFenBu")) {
+                return distributions.incrementAndGet() == 2
+                        ? validDistribution().replace("\"1\":6", "\"1\":1012") : validDistribution();
+            }
+            if (totals.incrementAndGet() > 1) throw new IOException("EOF");
+            return "{\"rc\":0,\"data\":{\"total\":1040}}";
+        }, TRADING_DAY_CLOCK);
+        assertTrue(service.getMarketBreadth().isSuccess());
+        assertFalse(service.getMarketBreadth().isSuccess());
+        assertFalse(service.getMarketBreadth().isSuccess());
+        assertEquals(3, totals.get());
     }
 
     private MarketBreadthService serviceReturning(String distribution, int total) {

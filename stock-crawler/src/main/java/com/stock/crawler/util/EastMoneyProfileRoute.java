@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
-/** Only public A-share profile reads can switch hosts. Each invocation sends at most one request. */
+/** Only public A-share profile reads can switch hosts. Real-time enrichment stays single-attempt. */
 final class EastMoneyProfileRoute {
     static final String PRIMARY = "push2.eastmoney.com";
     static final String BACKUP = "82.push2.eastmoney.com";
@@ -24,16 +24,22 @@ final class EastMoneyProfileRoute {
     private static final Pattern STOCK_ID = Pattern.compile("1\\.6[0-9]{5}|0\\.(?:00|30)[0-9]{4}");
     private static final Pattern FIELD_LIST = Pattern.compile("f[0-9]+(?:,f[0-9]+)*");
     private static final Map<String, String> QUOTE_HEADERS = Map.of("Referer", "https://quote.eastmoney.com/");
-    private static final Map<String, String> PROFILE_HEADERS = Map.of(
+    static final Map<String, String> PROFILE_HEADERS = Map.of(
             "Referer", "https://quote.eastmoney.com/", "Origin", "https://quote.eastmoney.com");
     private static final EastMoneyProfileRoute STOCK = new EastMoneyProfileRoute(System::nanoTime);
     private static final EastMoneyProfileRoute CONCEPT = new EastMoneyProfileRoute(System::nanoTime);
 
     private final LongSupplier clock;
+    private final String backupHost;
     private final AtomicReference<Long> backupUntil = new AtomicReference<>();
 
     EastMoneyProfileRoute(LongSupplier clock) {
+        this(clock, BACKUP);
+    }
+
+    EastMoneyProfileRoute(LongSupplier clock, String backupHost) {
         this.clock = clock;
+        this.backupHost = backupHost;
     }
 
     static EastMoneyProfileRoute forRequest(HttpUrl url, Map<String, String> headers, CrawlerRequestPolicy policy) {
@@ -71,12 +77,19 @@ final class EastMoneyProfileRoute {
     }
 
     String fetch(Request primary, Fetcher fetcher) throws IOException {
-        Long until = backupUntil.get();
+        return fetch(primary, fetcher, backupUntil.get(), false);
+    }
+
+    String fetchWithFallback(Request primary, Fetcher fetcher) throws IOException {
+        return fetch(primary, fetcher, backupUntil.get(), true);
+    }
+
+    private String fetch(Request primary, Fetcher fetcher, Long until, boolean canRetry) throws IOException {
         boolean useBackup = until != null && clock.getAsLong() - until < 0;
         Request request = useBackup
-                ? primary.newBuilder().url(primary.url().newBuilder().host(BACKUP).build()).build()
+                ? primary.newBuilder().url(primary.url().newBuilder().host(backupHost).build()).build()
                 : primary;
-        if (useBackup) log.debug("crawler_profile_backup path={} host={}", request.url().encodedPath(), BACKUP);
+        if (useBackup) log.debug("crawler_profile_backup path={} host={}", request.url().encodedPath(), backupHost);
         try {
             String response = fetcher.get(request);
             if (!useBackup && until != null) backupUntil.compareAndSet(until, null);
@@ -87,7 +100,18 @@ final class EastMoneyProfileRoute {
                 Long next = useBackup ? null : clock.getAsLong() + BACKUP_WINDOW.toNanos();
                 if (backupUntil.compareAndSet(until, next)) {
                     log.info("crawler_profile_next_host path={} host={}",
-                            primary.url().encodedPath(), useBackup ? PRIMARY : BACKUP);
+                            primary.url().encodedPath(), useBackup ? primary.url().host() : backupHost);
+                    // Only the caller that changed the route can retry. Reuse its deadline and permit.
+                    if (canRetry) {
+                        try {
+                            String response = fetch(primary, fetcher, next, false);
+                            log.info("crawler_profile_recovered path={} host={}",
+                                    primary.url().encodedPath(), useBackup ? primary.url().host() : backupHost);
+                            return response;
+                        } catch (HttpUtils.ProviderCallFailureException second) {
+                            throw new HttpUtils.StockInfoNodesUnavailableException(failure, second);
+                        }
+                    }
                 }
             }
             throw failure;

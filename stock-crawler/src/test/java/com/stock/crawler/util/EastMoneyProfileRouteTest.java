@@ -15,10 +15,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.InetAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -65,6 +67,127 @@ class EastMoneyProfileRouteTest {
         now.set(Duration.ofMinutes(5).toNanos());
         assertEquals("push2.eastmoney.com", route.fetch(primary, fetch));
         assertEquals(3, calls.size());
+    }
+
+    private static Request basicInfoRequest() {
+        return new Request.Builder().url(BASE + "stock/get?fltt=2&invt=2&fields=f57%2Cf58%2Cf43&secid=1.600519")
+                .header("Referer", "https://quote.eastmoney.com/")
+                .header("Origin", "https://quote.eastmoney.com").build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void basicInfoRecoversOnAlternateNodeAndKeepsItForLaterRequests(boolean disconnect) throws Exception {
+        InetAddress address = InetAddress.getByName("localhost");
+        var localRoute = new EastMoneyProfileRoute(now::get, address.getHostAddress());
+        try (var server = new MockWebServer()) {
+            server.enqueue(disconnect
+                    ? new MockResponse().setBody("partial").setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                    : new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setBody("recovered"));
+            server.start(address, 0);
+            Request basic = localRequest(server);
+            assertEquals("recovered", HttpUtils.getStockInfo(basic, localRoute, POLICY, true));
+            assertEquals(2, server.getRequestCount());
+            var first = server.takeRequest();
+            var second = server.takeRequest();
+            assertEquals(basic.url().uri().getRawAuthority(), first.getHeader("Host"));
+            assertEquals(basic.url().newBuilder().host(address.getHostAddress()).build().uri().getRawAuthority(),
+                    second.getHeader("Host"));
+            assertEquals(first.getPath(), second.getPath());
+            assertEquals(first.getHeader("Origin"), second.getHeader("Origin"));
+            assertEquals(address.getHostAddress(), localRoute.fetch(basic, r -> r.url().host()));
+        }
+    }
+
+    @Test
+    void sharedThrottleReservesSecondSlotForSurveyAndSwitchesNextQuote() throws IOException, InterruptedException {
+        InetAddress address = InetAddress.getByName("localhost");
+        var localRoute = new EastMoneyProfileRoute(now::get, address.getHostAddress());
+        try (var server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setBody("next quote"));
+            server.start(address, 0);
+            Request basic = localRequest(server);
+            assertThrowsExactly(HttpUtils.ProviderCallFailureException.class,
+                    () -> HttpUtils.getStockInfo(basic, localRoute, POLICY, false));
+            assertEquals(1, server.getRequestCount());
+            assertEquals("next quote", HttpUtils.getStockInfo(basic, localRoute, POLICY, false));
+            assertEquals(2, server.getRequestCount());
+            assertNotEquals(server.takeRequest().getHeader("Host"), server.takeRequest().getHeader("Host"));
+        }
+    }
+
+    private Request localRequest(MockWebServer server) {
+        var basic = basicInfoRequest();
+        return basic.newBuilder().url(server.url("/api/qt/stock/get").newBuilder().host("localhost")
+                .encodedQuery(basic.url().encodedQuery()).build()).build();
+    }
+
+    @Test
+    void profileFallbackHonorsOuterDeadline() throws IOException {
+        InetAddress address = InetAddress.getByName("localhost");
+        var localRoute = new EastMoneyProfileRoute(now::get, address.getHostAddress());
+        try (var server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setBody("late").setBodyDelay(2, TimeUnit.SECONDS));
+            server.start(address, 0);
+            var policy = POLICY.withDeadline(RequestDeadline.after(Duration.ofMillis(350)));
+            assertThrows(IOException.class, () -> HttpUtils.getStockInfo(localRequest(server), localRoute, policy, true));
+            assertEquals(2, server.getRequestCount());
+        }
+    }
+
+    @Test
+    void basicInfoStopsAfterBothHostsFailAndDoesNotRetryRejections() throws IOException {
+        Request basic = basicInfoRequest();
+        try (var server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(502));
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setResponseCode(429));
+            server.start();
+            EastMoneyProfileRoute.Fetcher fetch = r -> HttpUtils.get(server.url("/fault").toString(), null, POLICY);
+            var both = assertThrows(HttpUtils.StockInfoNodesUnavailableException.class,
+                    () -> route.fetchWithFallback(basic, fetch));
+            assertEquals(1, both.getSuppressed().length);
+            assertTrue(both.getSuppressed()[0].getMessage().contains("502"));
+            assertEquals(2, server.getRequestCount());
+            assertEquals(EastMoneyProfileRoute.PRIMARY, route.fetch(basic, r -> r.url().host()));
+            assertThrows(ProviderRateLimitException.class, () -> route.fetchWithFallback(basic, fetch));
+            assertEquals(3, server.getRequestCount());
+            assertEquals(EastMoneyProfileRoute.PRIMARY, route.fetchWithFallback(basic, r -> r.url().host()));
+        }
+    }
+
+    @Test
+    void twoFailedNodesCountAsOnlyOneFailureOfTheProvider() throws IOException {
+        InetAddress address = InetAddress.getByName("localhost");
+        var localRoute = new EastMoneyProfileRoute(now::get, address.getHostAddress());
+        try (var server = new MockWebServer()) {
+            for (int i = 0; i < 6; i++) server.enqueue(new MockResponse().setResponseCode(502));
+            server.start(address, 0);
+            Request basic = localRequest(server);
+            for (int i = 1; i <= 3; i++) {
+                assertThrows(HttpUtils.ProviderCallFailureException.class,
+                        () -> HttpUtils.getStockInfo(basic, localRoute, POLICY, true));
+                assertEquals(2 * i, server.getRequestCount());
+            }
+            assertThrows(ProviderCircuitOpenException.class, () -> HttpUtils.getStockInfo(basic, localRoute, POLICY, true));
+            assertEquals(6, server.getRequestCount());
+        }
+    }
+
+    @Test
+    void basicInfoDoesNotRetryBudgetExhaustionOrInterruptions() {
+        for (IOException rejection : List.of(new RequestBudgetExceededException("deadline"),
+                new InterruptedIOException("cancelled"), new ProviderCircuitOpenException("eastmoney", Duration.ofSeconds(1)))) {
+            var calls = new ArrayList<Request>();
+            assertSame(rejection, assertThrows(IOException.class, () -> route.fetchWithFallback(basicInfoRequest(), r -> {
+                calls.add(r);
+                throw rejection;
+            })));
+            assertEquals(1, calls.size());
+        }
     }
 
     @Test

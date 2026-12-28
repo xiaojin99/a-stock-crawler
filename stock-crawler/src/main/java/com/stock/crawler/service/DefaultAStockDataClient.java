@@ -142,14 +142,12 @@ public class DefaultAStockDataClient implements AStockDataClient {
 
         if (quote != null) {
             StockBasicInfo info = toBasicInfo(quote);
-            if (EASTMONEY_STOCK_BASIC_ENRICHMENT_ENABLED) {
-                enrichStockBasicInfo(stockCode, info);
+            boolean sina = "Sina".equalsIgnoreCase(quote.getSource());
+            String source = sina ? "stock-info:sina-fallback" : "stock-info:tencent-first";
+            if (EASTMONEY_STOCK_BASIC_ENRICHMENT_ENABLED && enrichStockBasicInfo(stockCode, info)) {
+                source = sina ? "stock-info:sina-eastmoney-enriched" : "stock-info:tencent-eastmoney-enriched";
             }
-            return DataResult.success(info,
-                    EASTMONEY_STOCK_BASIC_ENRICHMENT_ENABLED
-                            ? "stock-info:tencent-eastmoney-enriched"
-                            : "stock-info:tencent-first",
-                    elapsedMs(startedAt));
+            return DataResult.success(info, source, elapsedMs(startedAt));
         }
 
         try {
@@ -166,13 +164,15 @@ public class DefaultAStockDataClient implements AStockDataClient {
         }
     }
 
-    private void enrichStockBasicInfo(String stockCode, StockBasicInfo info) {
+    private boolean enrichStockBasicInfo(String stockCode, StockBasicInfo info) {
         try {
             StockBasicInfo eastMoneyInfo = stockIntelligenceService.getStockBasicInfo(stockCode);
             mergeStockBasicInfo(info, eastMoneyInfo);
+            return eastMoneyInfo != null;
         } catch (Exception ex) {
             log.warn("stock_info_eastmoney_enrichment_failed stockCode={} message={}",
                     stockCode, ex.getMessage());
+            return false;
         }
     }
 
@@ -315,6 +315,9 @@ public class DefaultAStockDataClient implements AStockDataClient {
         info.setName(quote.getName());
         info.setPrice(quote.getPrice());
         info.setMarketCap(quote.getMarketCap());
+        info.setFloatMarketCap(quote.getFloatMarketCap());
+        info.setFloatShares(quote.getFloatShares());
+        info.setTotalShares(quote.getTotalShares());
         return info;
     }
 

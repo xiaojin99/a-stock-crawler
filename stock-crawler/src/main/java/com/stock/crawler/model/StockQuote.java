@@ -26,6 +26,9 @@ public class StockQuote implements Serializable {
     private BigDecimal pe;
     private BigDecimal pb;
     private BigDecimal marketCap;
+    private BigDecimal floatMarketCap;
+    private BigDecimal floatShares;
+    private BigDecimal totalShares;
     private BigDecimal bid1Price;
     private Long bid1Volume;
     private BigDecimal ask1Price;
@@ -48,6 +51,7 @@ public class StockQuote implements Serializable {
                 .open(open).high(high).low(low).volume(volume).amount(amount)
                 .change(change).changePercent(changePercent).turnoverRate(turnoverRate)
                 .pe(pe).pb(pb).marketCap(marketCap)
+                .totalShares(totalShares).floatShares(floatShares).floatMarketCap(floatMarketCap)
                 .bid1Price(bid1Price).bid1Volume(bid1Volume)
                 .ask1Price(ask1Price).ask1Volume(ask1Volume)
                 .time(time).source(source).stale(stale)
@@ -84,6 +88,12 @@ public class StockQuote implements Serializable {
     public void setPb(BigDecimal pb) { this.pb = pb; }
     public BigDecimal getMarketCap() { return marketCap; }
     public void setMarketCap(BigDecimal marketCap) { this.marketCap = marketCap; }
+    public BigDecimal getTotalShares() { return totalShares; }
+    public void setTotalShares(BigDecimal totalShares) { this.totalShares = totalShares; }
+    public BigDecimal getFloatShares() { return floatShares; }
+    public void setFloatShares(BigDecimal floatShares) { this.floatShares = floatShares; }
+    public BigDecimal getFloatMarketCap() { return floatMarketCap; }
+    public void setFloatMarketCap(BigDecimal floatMarketCap) { this.floatMarketCap = floatMarketCap; }
     public BigDecimal getBid1Price() { return bid1Price; }
     public void setBid1Price(BigDecimal bid1Price) { this.bid1Price = bid1Price; }
     public Long getBid1Volume() { return bid1Volume; }
@@ -117,6 +127,9 @@ public class StockQuote implements Serializable {
         public Builder pe(BigDecimal pe) { instance.pe = pe; return this; }
         public Builder pb(BigDecimal pb) { instance.pb = pb; return this; }
         public Builder marketCap(BigDecimal marketCap) { instance.marketCap = marketCap; return this; }
+        public Builder totalShares(BigDecimal totalShares) { instance.totalShares = totalShares; return this; }
+        public Builder floatShares(BigDecimal floatShares) { instance.floatShares = floatShares; return this; }
+        public Builder floatMarketCap(BigDecimal floatMarketCap) { instance.floatMarketCap = floatMarketCap; return this; }
         public Builder bid1Price(BigDecimal bid1Price) { instance.bid1Price = bid1Price; return this; }
         public Builder bid1Volume(Long bid1Volume) { instance.bid1Volume = bid1Volume; return this; }
         public Builder ask1Price(BigDecimal ask1Price) { instance.ask1Price = ask1Price; return this; }

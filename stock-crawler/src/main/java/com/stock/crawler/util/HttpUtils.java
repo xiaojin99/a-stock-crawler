@@ -101,11 +101,7 @@ public final class HttpUtils {
             String url,
             Map<String, String> headers,
             CrawlerRequestPolicy policy) throws IOException {
-        Request.Builder builder = defaultGetBuilder(url)
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Referer", "https://quote.eastmoney.com/");
-        addHeaders(builder, headers);
-        Request request = builder.build();
+        Request request = eastMoneyRequest(url, headers);
         var route = EastMoneyProfileRoute.forRequest(request.url(), headers, policy);
         if (route != null) {
             return route.fetch(request, selected -> new String(
@@ -114,7 +110,43 @@ public final class HttpUtils {
         return new String(executeBytes(request, url, policy), StandardCharsets.UTF_8);
     }
 
-    /** Only market totals may switch hosts within a single call. Accept no caller-provided headers. */
+    private static Request eastMoneyRequest(String url, Map<String, String> headers) {
+        Request.Builder builder = defaultGetBuilder(url)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Referer", "https://quote.eastmoney.com/");
+        addHeaders(builder, headers);
+        return builder.build();
+    }
+
+    /** Only the standalone basic-info lookup opts into an alternate attempt within its original budget. */
+    public static String getEastMoneyStockInfo(String url, CrawlerRequestPolicy policy) throws IOException {
+        var headers = EastMoneyProfileRoute.PROFILE_HEADERS;
+        Request primary = eastMoneyRequest(url, headers);
+        var route = EastMoneyProfileRoute.forRequest(primary.url(), headers, policy);
+        if (route == null || !"/api/qt/stock/get".equals(primary.url().encodedPath())) {
+            return new String(executeBytes(primary, url, policy), StandardCharsets.UTF_8);
+        }
+        return getStockInfo(primary, route, policy, SEPARATE_PUSH2_THROTTLE);
+    }
+
+    static String getStockInfo(Request primary, EastMoneyProfileRoute route, CrawlerRequestPolicy policy,
+                               boolean separatePush2)
+            throws IOException {
+        if (policy.maxAttempts() != 1) throw new IllegalArgumentException("One attempt per profile node");
+        var deadline = policy.deadline() == null ? RequestDeadline.after(policy.callDeadline())
+                : policy.deadline().limit(policy.callDeadline());
+        var bounded = policy.withDeadline(deadline);
+        return withCircuit(primary.url().toString(), permit -> {
+            EastMoneyProfileRoute.Fetcher fetcher = selected -> new String(
+                    executeBytesWithRetries(selected, selected.url().toString(), bounded, permit, null),
+                    StandardCharsets.UTF_8);
+            // Two 2–2.5s throttle waits can consume the entire interactive budget. With a shared
+            // throttle, reserve the second slot for company data and switch quote hosts next time.
+            return separatePush2 ? route.fetchWithFallback(primary, fetcher) : route.fetch(primary, fetcher);
+        });
+    }
+
+    /** Market total retries accept no caller-provided headers. */
     public static String getEastMoneyMarketTotal(String url, CrawlerRequestPolicy policy) throws IOException {
         Request primary = marketTotalRequest(url);
         HttpUrl target = primary.url();
@@ -275,10 +307,19 @@ public final class HttpUtils {
 
     private static byte[] executeBytes(
             Request request, String url, CrawlerRequestPolicy policy, String retryHost) throws IOException {
+        return withCircuit(url, permit -> executeBytesWithRetries(request, url, policy, permit, retryHost));
+    }
+
+    @FunctionalInterface
+    private interface ProviderOperation<T> {
+        T run(CircuitState permit) throws IOException;
+    }
+
+    private static <T> T withCircuit(String url, ProviderOperation<T> operation) throws IOException {
         CircuitState permit = acquireCircuitPermit(providerKey(url));
         CircuitOutcome outcome = CircuitOutcome.CANCELLED;
         try {
-            byte[] body = executeBytesWithRetries(request, url, policy, permit, retryHost);
+            T body = operation.run(permit);
             outcome = CircuitOutcome.SUCCESS;
             return body;
         } catch (ProviderRateLimitException | NonRetryableHttpException exception) {
@@ -352,6 +393,9 @@ public final class HttpUtils {
                 } else {
                     if (response.body() == null) {
                         throw new NonRetryableHttpException("Response body is null from: " + url);
+                    }
+                    if (attempt > 1) {
+                        log.info("crawler_http_recovered host={} attempt={}", request.url().host(), attempt);
                     }
                     return response.body();
                 }
@@ -639,7 +683,16 @@ public final class HttpUtils {
         }
     }
 
-    static final class ProviderCallFailureException extends IOException {
+    /** Only two actual failed stock/get attempts qualify for a profile cooldown. */
+    public static final class StockInfoNodesUnavailableException extends ProviderCallFailureException {
+        StockInfoNodesUnavailableException(ProviderCallFailureException first, ProviderCallFailureException second) {
+            super("Both EastMoney stock profile nodes failed", second);
+            addSuppressed(first);
+        }
+    }
+
+    /** Transport or 5xx failure, distinct from cancellation, cooldown or rejection. */
+    public static class ProviderCallFailureException extends IOException {
 
         private ProviderCallFailureException(String message) {
             super(message);
