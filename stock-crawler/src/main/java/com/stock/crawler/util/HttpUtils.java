@@ -388,6 +388,9 @@ public final class HttpUtils {
                             attempt,
                             policy.maxAttempts(),
                             url);
+                } else if (status == 302) {
+                    // Never follow or forward Location. A caller may have an independent data source.
+                    throw new RedirectRejectedException();
                 } else if (status < 200 || status >= 300) {
                     throw new NonRetryableHttpException("HTTP " + status + " from: " + url);
                 } else {
@@ -676,7 +679,13 @@ public final class HttpUtils {
         }
     }
 
-    private static final class NonRetryableHttpException extends IOException {
+    public static final class RedirectRejectedException extends NonRetryableHttpException {
+        private RedirectRejectedException() {
+            super("HTTP 302 redirect rejected");
+        }
+    }
+
+    private static class NonRetryableHttpException extends IOException {
 
         private NonRetryableHttpException(String message) {
             super(message);

@@ -55,6 +55,10 @@ public class StockIntelligenceService {
     private static final String EASTMONEY_STOCK_INFO_URL = "https://push2.eastmoney.com/api/qt/stock/get";
     private static final String SURVEY_URL =
             "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code=";
+    private static final String CAPITAL_URL =
+            "https://emweb.securities.eastmoney.com/PC_HSF10/CapitalStockStructure/PageAjax?code=";
+    private static final Map<String, String> F10_HEADERS =
+            Map.of("Referer", "https://emweb.securities.eastmoney.com/");
     private static final Duration PROFILE_COOLDOWN = Duration.ofMinutes(1);
     private static final String CNINFO_STOCK_MAP_URL = "http://www.cninfo.com.cn/new/data/szse_stock.json";
     private static final String CNINFO_ANNOUNCEMENT_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query";
@@ -250,13 +254,16 @@ public class StockIntelligenceService {
         String code = normalizeCode(stockCode);
         var interactive = CrawlerRequestPolicy.interactive();
         var policy = interactive.withDeadline(RequestDeadline.after(interactive.callDeadline()));
-        boolean supported = code.startsWith("6") || code.startsWith("00") || code.startsWith("30");
+        boolean supported = supportsCompanySurvey(code);
         Long until = surveyUntil;
         if (!supported || until == null || nanoTime.getAsLong() - until >= 0) {
             try {
                 return getPush2StockBasicInfo(code, policy);
-            } catch (HttpUtils.ProviderCallFailureException failure) {
+            } catch (HttpUtils.ProviderCallFailureException | HttpUtils.RedirectRejectedException failure) {
                 if (!supported || Thread.currentThread().isInterrupted()) throw failure;
+                if (failure instanceof HttpUtils.RedirectRejectedException) {
+                    log.warn("crawler_profile_redirect_rejected status=302 fallback=company-survey");
+                }
                 if (failure instanceof HttpUtils.StockInfoNodesUnavailableException) {
                     surveyUntil = nanoTime.getAsLong() + PROFILE_COOLDOWN.toNanos();
                     log.warn("crawler_profile_nodes_unavailable fallback=company-survey cooldownSeconds={}",
@@ -264,11 +271,50 @@ public class StockIntelligenceService {
                 }
             }
         }
+        StockBasicInfo info = fetchCompanySurvey(code, policy);
+        log.info("crawler_profile_recovered source=company-survey fields=name,industry,listDate");
+        return info;
+    }
+
+    private boolean supportsCompanySurvey(String code) {
+        return code.startsWith("6") || code.startsWith("00") || code.startsWith("30");
+    }
+
+    private StockBasicInfo fetchCompanySurvey(String code, CrawlerRequestPolicy policy) throws IOException {
         policy.deadline().remainingNanos();
         String symbol = (marketCode(code) == 1 ? "SH" : "SZ") + code;
-        String body = HttpUtils.getEastMoney(SURVEY_URL + symbol,
-                Map.of("Referer", "https://emweb.securities.eastmoney.com/"), policy);
-        return parseCompanySurvey(code, body);
+        return parseCompanySurvey(code, HttpUtils.getEastMoney(SURVEY_URL + symbol, F10_HEADERS, policy));
+    }
+
+    /** 独立查询东财 F10 静态资料和股本。无实时报价，不接入实时行情或常规资料补查。 */
+    public StockBasicInfo getCompanyProfileFromF10(String stockCode) throws IOException {
+        String code = normalizeCode(stockCode);
+        if (!supportsCompanySurvey(code)) throw new IllegalArgumentException("Expected Shanghai or Shenzhen A share");
+        var policy = CrawlerRequestPolicy.interactive().withDeadline(RequestDeadline.after(Duration.ofSeconds(10)));
+        StockBasicInfo info = fetchCompanySurvey(code, policy);
+        policy.deadline().remainingNanos();
+        String exchange = marketCode(code) == 1 ? "SH" : "SZ";
+        String body = HttpUtils.getEastMoney(CAPITAL_URL + exchange + code, F10_HEADERS, policy);
+        JsonNode rows = objectMapper.readTree(body).path("gbjg");
+        JsonNode row = rows.path(0);
+        if (!rows.isArray() || rows.size() != 1 || !(code + "." + exchange).equals(text(row, "SECUCODE"))
+                || !code.equals(text(row, "SECURITY_CODE"))) {
+            throw new IOException("Invalid EastMoney capital structure");
+        }
+        BigDecimal total = positiveShares(row.path("TOTAL_SHARES"));
+        // UNLIMITED_SHARES 还可能包含 H 股。仅使用已上市流通的 A 股。
+        BigDecimal floating = positiveShares(row.path("LISTED_A_SHARES"));
+        if (floating.compareTo(total) > 0) throw new IOException("Float shares exceed total shares");
+        info.setTotalShares(total);
+        info.setFloatShares(floating);
+        return info;
+    }
+
+    private BigDecimal positiveShares(JsonNode field) throws IOException {
+        if (!field.isIntegralNumber() || !field.canConvertToLong() || field.longValue() <= 0) {
+            throw new IOException("Invalid EastMoney share count");
+        }
+        return field.decimalValue();
     }
 
     private StockBasicInfo parseCompanySurvey(String code, String body) throws IOException {
@@ -292,7 +338,6 @@ public class StockIntelligenceService {
         } catch (DateTimeParseException ex) {
             throw new IOException("Invalid EastMoney listing date", ex);
         }
-        log.info("crawler_profile_recovered source=company-survey fields=name,industry,listDate");
         return info;
     }
 

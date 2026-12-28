@@ -66,7 +66,7 @@ class HttpUtilsDeadlineTest {
     void automaticRedirectCannotSpendAnExtraUnadmittedAttempt() {
         server.enqueue(new MockResponse().setResponseCode(302).addHeader("Location", server.url("/next")));
         server.enqueue(new MockResponse().setBody("unexpected"));
-        assertThrows(IOException.class, () -> HttpUtils.get(server.url("/redirect").toString(), null,
+        assertThrows(HttpUtils.RedirectRejectedException.class, () -> HttpUtils.get(server.url("/redirect").toString(), null,
                 policy(Duration.ofSeconds(3), 2)));
         assertEquals(1, server.getRequestCount());
     }

@@ -37,6 +37,49 @@ class StockIntelligenceServiceTest {
              "fxxg":[{"SECUCODE":"600519.SH","LISTING_DATE":"2001-08-27 00:00:00"}]}
             """;
 
+    private static final String CAPITAL = """
+            {"gbjg":[{"SECUCODE":"688981.SH","SECURITY_CODE":"688981","TOTAL_SHARES":8562503696,
+                       "LISTED_A_SHARES":2000593909,"UNLIMITED_SHARES":8015321623}]}
+            """;
+
+    @Test
+    void f10UsesOnlyListedASharesAndDoesNotInventPrices() throws IOException {
+        try (var http = mockStatic(HttpUtils.class)) {
+            var budget = new AtomicReference<CrawlerRequestPolicy>();
+            http.when(() -> HttpUtils.getEastMoney(contains("CompanySurvey/PageAjax?code=SH688981"), anyMap(), any()))
+                    .thenAnswer(call -> {
+                        budget.set(call.getArgument(2));
+                        return SURVEY.replace("600519", "688981").replace("贵州茅台", "中芯国际")
+                                .replace("食品饮料-饮料-白酒", "半导体").replace("2001-08-27", "2020-07-16");
+                    });
+            http.when(() -> HttpUtils.getEastMoney(contains("CapitalStockStructure/PageAjax?code=SH688981"), anyMap(), any()))
+                    .thenAnswer(call -> {
+                        assertSame(budget.get(), call.getArgument(2));
+                        return CAPITAL;
+                    });
+            var info = new StockIntelligenceService().getCompanyProfileFromF10("688981.SH");
+            assertEquals("688981", info.getCode());
+            assertEquals(new BigDecimal("8562503696"), info.getTotalShares());
+            assertEquals(new BigDecimal("2000593909"), info.getFloatShares());
+            assertNull(info.getPrice());
+            assertNull(info.getMarketCap());
+        }
+    }
+
+    @Test
+    void f10RejectsWrongSecurityMissingOrInconsistentCapital() throws IOException {
+        for (String body : List.of("{}", CAPITAL.replace("688981.SH", "688981.SZ"),
+                CAPITAL.replace("LISTED_A_SHARES", "UNKNOWN"), CAPITAL.replace("8562503696", "1"),
+                CAPITAL.replace("2000593909", "0"), CAPITAL.replace("2000593909", "2.4"))) {
+            try (var http = mockStatic(HttpUtils.class)) {
+                http.when(() -> HttpUtils.getEastMoney(contains("CompanySurvey"), anyMap(), any()))
+                        .thenReturn(SURVEY.replace("600519", "688981"));
+                http.when(() -> HttpUtils.getEastMoney(contains("CapitalStockStructure"), anyMap(), any())).thenReturn(body);
+                assertThrows(IOException.class, () -> new StockIntelligenceService().getCompanyProfileFromF10("688981"));
+            }
+        }
+    }
+
     @Test
     void surveyUsesRemainingDeadlineThenReturnsToQuoteNodesAfterOneMinute() throws IOException {
         AtomicLong time = new AtomicLong();
@@ -70,6 +113,25 @@ class StockIntelligenceServiceTest {
             var recovered = service.getStockBasicInfo("600519");
             assertEquals(new BigDecimal("1250081601"), recovered.getTotalShares());
             assertNull(recovered.getFloatShares());
+        }
+    }
+
+    @Test
+    void rejectedRedirectOnlyUsesKnownCompanySurveyWithinOriginalDeadline() throws IOException {
+        try (var http = mockStatic(HttpUtils.class)) {
+            http.when(() -> HttpUtils.getEastMoneyStockInfo(contains("stock/get"), any()))
+                    .thenThrow(HttpUtils.RedirectRejectedException.class);
+            http.when(() -> HttpUtils.getEastMoney(
+                    eq("https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code=SH600519"),
+                    anyMap(), any())).thenAnswer(call -> {
+                        CrawlerRequestPolicy policy = call.getArgument(2);
+                        assertTrue(policy.deadline().remainingNanos() <= Duration.ofSeconds(5).toNanos());
+                        return SURVEY;
+                    });
+            var info = new StockIntelligenceService().getStockBasicInfo("600519");
+            assertEquals("2001-08-27", info.getListDate());
+            assertNull(info.getPrice());
+            assertNull(info.getTotalShares());
         }
     }
 
