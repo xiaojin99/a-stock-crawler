@@ -23,7 +23,7 @@ class HttpUtilsPolicyTest {
 
     @BeforeEach
     void setUp() throws IOException {
-        HttpUtils.clearCooldownsForTest();
+        HttpUtils.resetProviderStateForTest(System::currentTimeMillis);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
@@ -32,7 +32,7 @@ class HttpUtilsPolicyTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
-        HttpUtils.clearCooldownsForTest();
+        HttpUtils.resetProviderStateForTest(System::currentTimeMillis);
     }
 
     @Test

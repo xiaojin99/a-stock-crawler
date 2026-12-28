@@ -9,6 +9,7 @@ import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +36,7 @@ class EastMoneyProfileRouteTest {
     private final EastMoneyProfileRoute route = new EastMoneyProfileRoute(now::get);
     private final Request primary = new Request.Builder().url(CONCEPT).header("Referer", HEADERS.get("Referer")).build();
 
+    @BeforeEach
     @AfterEach
     void reset() {
         HttpUtils.resetProviderStateForTest(System::currentTimeMillis);
